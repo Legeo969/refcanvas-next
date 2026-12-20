@@ -2399,6 +2399,12 @@ mod tests {
         assert!(peak > 0.3, "expected clear sine wave energy, got {peak}");
     }
 
+    /// 无声卡环境（如 CI 容器）打开合法音频会得到 cpal 的 NoDevice 错误。
+    /// 只有这种情况跳过测试，其他错误照常让测试失败。
+    fn audio_output_unavailable(err: &str) -> bool {
+        err.contains("NoDevice") || err.contains("无法打开音频输出设备")
+    }
+
     #[test]
     fn wav_playback_lifecycle_and_accurate_duration() {
         let path = unique_temp_path("wav");
@@ -2433,6 +2439,10 @@ mod tests {
             }
             PlayerEvent::Error(err) => {
                 let _ = std::fs::remove_file(&path);
+                if audio_output_unavailable(&err) {
+                    eprintln!("skipped: no audio output device ({err})");
+                    return;
+                }
                 panic!("unexpected error opening valid WAV: {err}");
             }
             _ => unreachable!(),
@@ -2494,6 +2504,11 @@ mod tests {
         });
         match loaded {
             Some(PlayerEvent::Loaded { .. }) => {}
+            Some(PlayerEvent::Error(err)) if audio_output_unavailable(&err) => {
+                let _ = std::fs::remove_file(&path);
+                eprintln!("skipped: no audio output device ({err})");
+                return;
+            }
             other => {
                 let _ = std::fs::remove_file(&path);
                 panic!("expected Loaded event for valid WAV, got {other:?}");

@@ -12,6 +12,12 @@ use crate::theme;
 pub struct CanvasOverlayData {
     /// 当前选中条目在屏幕空间的包围盒 `[left, top, right, bottom]`（逻辑像素）。
     pub selection_rect: Option<[f32; 4]>,
+    /// 多选时其余选中项在屏幕空间的包围盒列表。
+    pub extra_selection_rects: Vec<[f32; 4]>,
+    /// 空地拖拽框选的屏幕空间选区矩形 `[left, top, right, bottom]`。
+    pub marquee_rect: Option<[f32; 4]>,
+    /// 当前选中条目是否处于锁定状态（柔和琥珀边框 + 右上角挂锁微徽标）。
+    pub selected_locked: bool,
     /// 当前活跃的 Figma 磁吸辅助线（屏幕逻辑像素起点与终点）。
     pub snap_guides: Vec<([f32; 2], [f32; 2])>,
     /// 当前画布条目总数（为 0 时显示轻量空画布引导）。
@@ -34,37 +40,124 @@ pub fn show_canvas_overlay(ui: &egui::Ui, data: &CanvasOverlayData) {
         painter.circle_filled(b, 2.5, theme::MAGENTA);
     }
 
-    // 2. 选中参考图的 Apple/Figma 边界框 + 白底绿边圆角手柄（带暗色外阴影圈确保亮图上也锐利）
-    if let Some([left, top, right, bottom]) = data.selection_rect {
+    // 2. 多选辅助选中框（细描边）
+    let extra_color = if data.selected_locked {
+        Color32::from_rgba_unmultiplied(theme::AMBER.r(), theme::AMBER.g(), theme::AMBER.b(), 190)
+    } else {
+        Color32::from_rgba_unmultiplied(
+            theme::EMERALD.r(),
+            theme::EMERALD.g(),
+            theme::EMERALD.b(),
+            205,
+        )
+    };
+    for &[left, top, right, bottom] in &data.extra_selection_rects {
         let rect = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
         painter.rect_stroke(
             rect,
             CornerRadius::same(2),
-            Stroke::new(1.5, theme::EMERALD),
+            Stroke::new(1.25, extra_color),
             StrokeKind::Outside,
         );
-        let corners = [
-            rect.left_top(),
-            rect.right_top(),
-            rect.left_bottom(),
-            rect.right_bottom(),
-        ];
-        for corner in corners {
-            let handle = Rect::from_center_size(corner, vec2(9.0, 9.0));
-            let shadow_rect = handle.expand(1.0);
-            painter.rect_filled(
-                shadow_rect,
-                CornerRadius::same(3),
-                Color32::from_rgba_unmultiplied(0, 0, 0, 128),
+    }
+
+    // 2.1. 主选中参考图的 Apple/Figma 边界框（锁定态改用柔和琥珀细边 + 右上角挂锁微徽标）
+    if let Some([left, top, right, bottom]) = data.selection_rect {
+        let rect = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+        if data.selected_locked {
+            let amber_edge = Color32::from_rgba_unmultiplied(
+                theme::AMBER.r(),
+                theme::AMBER.g(),
+                theme::AMBER.b(),
+                220,
             );
-            painter.rect_filled(handle, CornerRadius::same(3), Color32::WHITE);
             painter.rect_stroke(
-                handle,
-                CornerRadius::same(3),
-                Stroke::new(1.5, theme::EMERALD),
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(1.5, amber_edge),
+                StrokeKind::Outside,
+            );
+            // 右上角精致微型挂锁徽标
+            let badge = Rect::from_center_size(
+                pos2(rect.right() - 12.0, rect.top() + 12.0),
+                vec2(18.0, 18.0),
+            );
+            painter.rect_filled(
+                badge,
+                CornerRadius::same(5),
+                Color32::from_rgba_unmultiplied_const(44, 34, 18, 228),
+            );
+            painter.rect_stroke(
+                badge,
+                CornerRadius::same(5),
+                Stroke::new(1.0, amber_edge),
                 StrokeKind::Inside,
             );
+            paint_icon(
+                &painter,
+                Rect::from_center_size(badge.center(), vec2(10.5, 10.5)),
+                Icon::Lock,
+                theme::AMBER,
+            );
+        } else {
+            painter.rect_stroke(
+                rect,
+                CornerRadius::same(2),
+                Stroke::new(1.5, theme::EMERALD),
+                StrokeKind::Outside,
+            );
+            let corners = [
+                rect.left_top(),
+                rect.right_top(),
+                rect.left_bottom(),
+                rect.right_bottom(),
+            ];
+            for corner in corners {
+                let handle = Rect::from_center_size(corner, vec2(9.0, 9.0));
+                let shadow_rect = handle.expand(1.0);
+                painter.rect_filled(
+                    shadow_rect,
+                    CornerRadius::same(3),
+                    Color32::from_rgba_unmultiplied(0, 0, 0, 128),
+                );
+                painter.rect_filled(handle, CornerRadius::same(3), Color32::WHITE);
+                painter.rect_stroke(
+                    handle,
+                    CornerRadius::same(3),
+                    Stroke::new(1.5, theme::EMERALD),
+                    StrokeKind::Inside,
+                );
+            }
         }
+    }
+
+    // 2.2. 空地拖拽框选的半透明 Emerald 选区矩形
+    if let Some([left, top, right, bottom]) = data.marquee_rect {
+        let rect = Rect::from_min_max(pos2(left, top), pos2(right, bottom));
+        painter.rect_filled(
+            rect,
+            CornerRadius::same(2),
+            Color32::from_rgba_unmultiplied(
+                theme::EMERALD.r(),
+                theme::EMERALD.g(),
+                theme::EMERALD.b(),
+                28,
+            ),
+        );
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(2),
+            Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(
+                    theme::EMERALD.r(),
+                    theme::EMERALD.g(),
+                    theme::EMERALD.b(),
+                    205,
+                ),
+            ),
+            StrokeKind::Inside,
+        );
     }
 
     // 3. 空画布 Apple Pro 磨砂居中欢迎卡

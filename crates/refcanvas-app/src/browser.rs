@@ -5,7 +5,7 @@
 //! - 将当前目录内的媒体文件分配独立临时 `AssetId`（`1 << 48` 起步）并注册到 `SharedPathMap`，
 //!   直接复用现有后台 `DecodePool` 为可见卡片按需解码真实缩略图
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use refcanvas_core::scanner::{asset_kind_for_path, should_skip_name};
@@ -15,6 +15,10 @@ use refcanvas_ui::{BrowseFolder, BrowseMedia, BrowseViewData, InspectorPreview, 
 
 /// 浏览器临时资产 ID 起始偏移（避开 SQLite 自增 ID 与 `SCRUB_ASSET_ID_BASE = 1 << 50`）。
 const BROWSE_ASSET_ID_BASE: u64 = 1 << 48;
+/// 子目录展平（Flat View）最大遍历深度。
+const FLAT_VIEW_MAX_DEPTH: usize = 8;
+/// 子目录展平（Flat View）最多收集的媒体数量（防止在盘符根目录卡死）。
+const FLAT_VIEW_MAX_ITEMS: usize = 5_000;
 
 /// 回收站中暂存的被移除参考板条目。
 #[derive(Debug, Clone)]
@@ -51,6 +55,8 @@ pub struct BrowserState {
     tabs: Vec<PathBuf>,
     /// 当前激活标签下标。
     active_tab: usize,
+    /// 是否展平显示子目录全部素材（Flat View）。
+    pub flat_view: bool,
 }
 
 impl Default for BrowserState {
@@ -67,6 +73,7 @@ impl Default for BrowserState {
             next_id: BROWSE_ASSET_ID_BASE,
             tabs: Vec::new(),
             active_tab: 0,
+            flat_view: false,
         }
     }
 }
@@ -119,58 +126,165 @@ impl BrowserState {
         Some(parent)
     }
 
+    /// 切换子目录展平（Flat View）并刷新当前视图。
+    pub fn set_flat_view(&mut self, flat: bool, paths: &SharedPathMap) {
+        if self.flat_view == flat {
+            return;
+        }
+        self.flat_view = flat;
+        self.reload(paths);
+    }
+
+    /// 在当前目录创建子文件夹并刷新。
+    pub fn create_folder(&mut self, name: &str, paths: &SharedPathMap) -> Result<PathBuf, String> {
+        let dir = self
+            .current_dir
+            .as_ref()
+            .ok_or_else(|| "当前没有打开的目录".to_string())?;
+        let clean = validate_entry_name(name)?;
+        let target = dir.join(&clean);
+        if target.exists() {
+            return Err(format!("已存在同名文件或文件夹：{clean}"));
+        }
+        std::fs::create_dir(&target).map_err(|e| format!("创建文件夹失败：{e}"))?;
+        self.reload(paths);
+        Ok(target)
+    }
+
+    /// 原地重命名文件或文件夹并刷新。
+    pub fn rename_entry(
+        &mut self,
+        target: &Path,
+        new_name: &str,
+        paths: &SharedPathMap,
+    ) -> Result<PathBuf, String> {
+        if !target.exists() {
+            return Err("原文件或文件夹不存在".to_string());
+        }
+        let clean = validate_entry_name(new_name)?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| "无法重命名根目录".to_string())?;
+        let dest = parent.join(&clean);
+        let same_path_case_only = target
+            .file_name()
+            .is_some_and(|old| old.to_string_lossy().eq_ignore_ascii_case(&clean));
+        if dest.exists() && !same_path_case_only {
+            return Err(format!("目标名称已存在：{clean}"));
+        }
+        std::fs::rename(target, &dest).map_err(|e| format!("重命名失败：{e}"))?;
+        self.reload(paths);
+        Ok(dest)
+    }
+
     /// 刷新当前目录内容。
     pub fn reload(&mut self, paths: &SharedPathMap) {
         self.folders.clear();
         self.media.clear();
         self.requested_thumbs.clear();
 
-        let Some(dir) = self.current_dir.as_ref() else {
-            return;
-        };
-        let Ok(read_dir) = std::fs::read_dir(dir) else {
+        let Some(root) = self.current_dir.clone() else {
             return;
         };
 
         let mut folders = Vec::new();
         let mut media = Vec::new();
 
-        for entry in read_dir.flatten() {
-            let file_name = entry.file_name().to_string_lossy().into_owned();
-            if should_skip_name(&file_name) {
-                continue;
+        if self.flat_view {
+            let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+            queue.push_back((root, 0));
+            while let Some((dir, depth)) = queue.pop_front() {
+                if media.len() >= FLAT_VIEW_MAX_ITEMS {
+                    break;
+                }
+                let Ok(read_dir) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in read_dir.flatten() {
+                    if media.len() >= FLAT_VIEW_MAX_ITEMS {
+                        break;
+                    }
+                    let file_name = entry.file_name().to_string_lossy().into_owned();
+                    if should_skip_name(&file_name) {
+                        continue;
+                    }
+                    let path = entry.path();
+                    let Ok(file_type) = entry.file_type() else {
+                        continue;
+                    };
+                    if file_type.is_symlink() {
+                        continue;
+                    }
+                    if file_type.is_dir() {
+                        if depth < FLAT_VIEW_MAX_DEPTH {
+                            queue.push_back((path, depth + 1));
+                        }
+                    } else if file_type.is_file()
+                        && let Some(kind) = asset_kind_for_path(&path)
+                    {
+                        let meta = entry.metadata().ok();
+                        let byte_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                        let modified_secs = meta
+                            .as_ref()
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        let asset_id = self.intern_asset(&path, paths);
+                        media.push(BrowseMedia {
+                            asset_id,
+                            name: file_name,
+                            path,
+                            kind,
+                            byte_size,
+                            modified_secs,
+                            thumbnail: None,
+                            thumbnail_size: None,
+                        });
+                    }
+                }
             }
-            let path = entry.path();
-            let Ok(file_type) = entry.file_type() else {
-                continue;
+        } else {
+            let Ok(read_dir) = std::fs::read_dir(&root) else {
+                return;
             };
-            if file_type.is_dir() {
-                folders.push(BrowseFolder {
-                    name: file_name,
-                    path,
-                });
-            } else if file_type.is_file()
-                && let Some(kind) = asset_kind_for_path(&path)
-            {
-                let meta = entry.metadata().ok();
-                let byte_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-                let modified_secs = meta
-                    .as_ref()
-                    .and_then(|m| m.modified().ok())
-                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0);
-                let asset_id = self.intern_asset(&path, paths);
-                media.push(BrowseMedia {
-                    asset_id,
-                    name: file_name,
-                    path,
-                    kind,
-                    byte_size,
-                    modified_secs,
-                    thumbnail: None,
-                    thumbnail_size: None,
-                });
+            for entry in read_dir.flatten() {
+                let file_name = entry.file_name().to_string_lossy().into_owned();
+                if should_skip_name(&file_name) {
+                    continue;
+                }
+                let path = entry.path();
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    folders.push(BrowseFolder {
+                        name: file_name,
+                        path,
+                    });
+                } else if file_type.is_file()
+                    && let Some(kind) = asset_kind_for_path(&path)
+                {
+                    let meta = entry.metadata().ok();
+                    let byte_size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                    let modified_secs = meta
+                        .as_ref()
+                        .and_then(|m| m.modified().ok())
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    let asset_id = self.intern_asset(&path, paths);
+                    media.push(BrowseMedia {
+                        asset_id,
+                        name: file_name,
+                        path,
+                        kind,
+                        byte_size,
+                        modified_secs,
+                        thumbnail: None,
+                        thumbnail_size: None,
+                    });
+                }
             }
         }
 
@@ -372,6 +486,21 @@ impl BrowserState {
     }
 }
 
+/// 校验新建文件夹 / 重命名输入的合法性（禁止空名、`.`/`..` 及 Windows 非法路径字符）。
+fn validate_entry_name(name: &str) -> Result<String, String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return Err("名称不能为空".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+    {
+        return Err("名称不能包含 / \\ : * ? \" < > |".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -444,5 +573,68 @@ mod tests {
         assert_eq!(b.step_audio_track(AssetId(4), 1, false), None);
         assert_eq!(b.step_audio_track(AssetId(2), 1, false), Some(AssetId(3)));
         assert_eq!(b.step_audio_track(AssetId(3), -1, false), Some(AssetId(2)));
+    }
+
+    #[test]
+    fn flat_view_collects_nested_media_and_skips_folders() {
+        let root = std::env::temp_dir().join(format!(
+            "refcanvas-flat-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let sub = root.join("sub").join("deep");
+        std::fs::create_dir_all(&sub).expect("mkdir");
+        std::fs::write(root.join("top.png"), b"a").expect("write");
+        std::fs::write(sub.join("nested.jpg"), b"b").expect("write");
+
+        let paths = SharedPathMap::default();
+        let mut browser = BrowserState::default();
+        browser.open_dir(root.clone(), false, &paths);
+        assert_eq!(browser.folders.len(), 1);
+        assert_eq!(browser.media.len(), 1);
+
+        browser.set_flat_view(true, &paths);
+        assert!(browser.folders.is_empty());
+        assert_eq!(browser.media.len(), 2);
+
+        browser.set_flat_view(false, &paths);
+        assert_eq!(browser.folders.len(), 1);
+        assert_eq!(browser.media.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn create_folder_and_rename_entry_validate_and_update() {
+        let root = std::env::temp_dir().join(format!(
+            "refcanvas-fsops-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let paths = SharedPathMap::default();
+        let mut browser = BrowserState::default();
+        browser.open_dir(root.clone(), false, &paths);
+
+        assert!(browser.create_folder("bad/name", &paths).is_err());
+        assert!(browser.create_folder("   ", &paths).is_err());
+        let created = browser.create_folder("refs", &paths).expect("create");
+        assert!(created.is_dir());
+        assert_eq!(browser.folders.len(), 1);
+        assert!(browser.create_folder("refs", &paths).is_err());
+
+        assert!(browser.rename_entry(&created, "bad:name", &paths).is_err());
+        let renamed = browser
+            .rename_entry(&created, "characters", &paths)
+            .expect("rename");
+        assert!(renamed.is_dir());
+        assert!(!created.exists());
+        assert_eq!(browser.folders[0].name, "characters");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

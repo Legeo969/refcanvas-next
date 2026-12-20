@@ -266,8 +266,12 @@ pub struct PixelPickerSample {
     pub source_rect: [u32; 4],
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// 每帧由 `refcanvas-ui` + 应用状态生成的只读渲染快照。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CanvasFrameSnapshot {
     /// 当前相机变换。
     pub camera: CameraTransform,
@@ -281,6 +285,27 @@ pub struct CanvasFrameSnapshot {
     pub selection: Option<SelectionBox>,
     /// 像素吸色放大镜采样；未启用吸色时为 `None`。
     pub pixel_picker: Option<PixelPickerSample>,
+    /// 开启画布全局灰度查看（测明度 Value Check）。
+    #[serde(default)]
+    pub grayscale: bool,
+    /// 是否显示画布背景世界点阵。
+    #[serde(default = "default_true")]
+    pub show_grid_dots: bool,
+}
+
+impl Default for CanvasFrameSnapshot {
+    fn default() -> Self {
+        Self {
+            camera: CameraTransform::default(),
+            damping_mode: CameraDampingMode::default(),
+            items: Vec::new(),
+            snap_guides: Vec::new(),
+            selection: None,
+            pixel_picker: None,
+            grayscale: false,
+            show_grid_dots: true,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -332,6 +357,8 @@ mod tests {
                 cursor_world: [128.0, 64.0],
                 source_rect: [100, 200, 11, 11],
             }),
+            grayscale: true,
+            show_grid_dots: false,
         }
     }
 
@@ -471,5 +498,23 @@ mod tests {
         assert!(snapshot.snap_guides.is_empty());
         assert!(snapshot.selection.is_none());
         assert!(snapshot.pixel_picker.is_none());
+        assert!(!snapshot.grayscale);
+        assert!(snapshot.show_grid_dots);
+    }
+
+    #[test]
+    fn canvas_frame_snapshot_serde_defaults_new_view_flags() {
+        let legacy_json = r#"{
+            "camera": {"pan": [0.0, 0.0], "zoom": 1.0, "viewport": [1280.0, 720.0]},
+            "damping_mode": "SpringSmooth",
+            "items": [],
+            "snap_guides": [],
+            "selection": null,
+            "pixel_picker": null
+        }"#;
+        let back: CanvasFrameSnapshot =
+            serde_json::from_str(legacy_json).expect("deserialize legacy snapshot");
+        assert!(!back.grayscale);
+        assert!(back.show_grid_dots);
     }
 }

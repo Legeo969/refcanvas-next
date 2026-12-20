@@ -171,6 +171,10 @@ impl App {
             if let Some(item) = refcanvas_ui::hit_test(&targets, world)
                 && let Some(state) = bw.board.item(item).cloned()
             {
+                if state.locked {
+                    bw.status_message = Some("该参考图已锁定（按 L 解锁）".to_string());
+                    return;
+                }
                 bw.board.select(Some(item));
                 bw.ui.interaction.crop.begin(item, state.crop_uv);
                 bw.crop_anchor = world_to_item_uv(bw, item, world).unwrap_or([0.0, 0.0]);
@@ -267,13 +271,19 @@ impl App {
             spacing_tolerance: 2.0 / zoom,
         };
         let outcome = snap_move(rect, &others, raw, config);
-        bw.board.set_position(
-            drag.item,
-            [
-                drag.start_position[0] + outcome.offset[0],
-                drag.start_position[1] + outcome.offset[1],
-            ],
-        );
+        let target_pos = [
+            drag.start_position[0] + outcome.offset[0],
+            drag.start_position[1] + outcome.offset[1],
+        ];
+        if bw.board.selected_count() > 1 {
+            let delta = [
+                target_pos[0] - state.position[0],
+                target_pos[1] - state.position[1],
+            ];
+            bw.board.move_selected_by(delta);
+        } else {
+            bw.board.set_position(drag.item, target_pos);
+        }
         bw.snap_guides = outcome
             .guides
             .into_iter()
@@ -284,8 +294,12 @@ impl App {
         }
     }
 
-    /// 开始一次条目拖动（主键点击命中条目时调用）。
+    /// 开始一次条目拖动（主键点击命中条目时调用；锁定条目拒绝拖动并温和提示）。
     pub fn begin_item_drag(bw: &mut BoardWindow, item: BoardItemId, world: [f32; 2]) {
+        if bw.board.item(item).is_some_and(|state| state.locked) {
+            bw.status_message = Some("该参考图已锁定（按 L 解锁）".to_string());
+            return;
+        }
         let start_position = bw
             .board
             .item(item)

@@ -39,6 +39,10 @@ pub struct ColorPanelState {
     pub tonemap: ToneMapMode,
     /// 仿色强度 `0..=1`。
     pub lut_strength: f32,
+    /// 生成与导出 `.cube` 的 3D LUT 尺寸（支持 `33` 或 `65`）。
+    pub lut_size: u32,
+    /// 实时直方图示波器 64 档归一化数据 `[R, G, B, Luma]`（范围 `0.0..=1.0`）。
+    pub scope_bins: Option<[[f32; 64]; 4]>,
     /// 是否开启分屏对比。
     pub split_enabled: bool,
     /// 分屏线位置（相对视口宽度的比例 `0..=1`）。
@@ -67,6 +71,8 @@ impl Default for ColorPanelState {
             gamma: 1.0,
             tonemap: ToneMapMode::Linear,
             lut_strength: 1.0,
+            lut_size: 33,
+            scope_bins: None,
             split_enabled: false,
             split_fraction: 0.5,
             lut_ready: false,
@@ -126,6 +132,8 @@ pub struct ColorPanelOutput {
     pub lut_enabled: bool,
     /// 仿色强度。
     pub lut_strength: f32,
+    /// 当前选择的 3D LUT 精度（`33` 或 `65`）。
+    pub lut_size: u32,
     /// 分屏线（逻辑像素 x）；`None` 表示不分屏。
     pub split_x: Option<f32>,
     /// 用户是否点击了「导出 .cube」。
@@ -143,6 +151,7 @@ impl Default for ColorPanelOutput {
             exposure: ExposureSettings::default(),
             lut_enabled: false,
             lut_strength: 0.0,
+            lut_size: 33,
             split_x: None,
             export_cube: false,
             fit_lut: None,
@@ -162,6 +171,7 @@ pub fn show_color_panel(
         exposure: state.exposure(),
         lut_enabled: state.lut_active(),
         lut_strength: state.lut_strength,
+        lut_size: normalize_lut_size(state.lut_size),
         split_x: state.split_x(viewport_width),
         export_cube: false,
         fit_lut: None,
@@ -253,6 +263,27 @@ pub fn show_color_panel(
 
                     theme::h_divider(ui);
 
+                    // ── 实时直方图示波器（达芬奇风格 RGB + Luma 包络）──
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("实时直方图示波器")
+                                .size(11.5)
+                                .strong()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new("RGB · LUMA")
+                                    .font(FontId::monospace(9.5))
+                                    .color(theme::TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(5.0);
+                    paint_histogram_scope(ui, state.scope_bins.as_ref(), content_w, 82.0);
+                    ui.add_space(6.0);
+                    theme::h_divider(ui);
+
                     // ── 分组一：曝光与色调映射 ──
                     ui.horizontal(|ui| {
                         ui.label(
@@ -329,12 +360,17 @@ pub fn show_color_panel(
                     ui.add_space(2.0);
 
                     // ── 分组二：3D LUT 参考图仿色与分屏 ──
-                    ui.label(
-                        egui::RichText::new("3D LUT 参考图仿色")
-                            .size(11.5)
-                            .strong()
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("3D LUT 参考图仿色")
+                                .size(11.5)
+                                .strong()
+                                .color(theme::TEXT_SECONDARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            show_lut_size_segmented(ui, &mut state.lut_size);
+                        });
+                    });
                     ui.add_space(6.0);
 
                     // 内嵌圆角分组卡片
@@ -540,11 +576,201 @@ pub fn show_color_panel(
     output.exposure = state.exposure();
     output.lut_enabled = state.lut_active();
     output.lut_strength = state.lut_strength;
+    output.lut_size = normalize_lut_size(state.lut_size);
     output.split_x = state.split_x(viewport_width);
     output.export_cube = export;
     output.fit_lut = fit_lut;
     output.reset_lut = reset_lut;
     output
+}
+
+#[inline]
+fn normalize_lut_size(size: u32) -> u32 {
+    if size == 65 { 65 } else { 33 }
+}
+
+fn show_lut_size_segmented(ui: &mut egui::Ui, current: &mut u32) {
+    let cur = normalize_lut_size(*current);
+    *current = cur;
+    egui::Frame::NONE
+        .fill(theme::BG_TRACK)
+        .stroke(Stroke::new(1.0, theme::HAIRLINE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::same(2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                for (val, label) in [(33u32, "33³"), (65u32, "65³")] {
+                    let active = cur == val;
+                    let (rect, resp) = ui.allocate_exact_size(vec2(34.0, 18.0), Sense::click());
+                    if active {
+                        theme::paint_glass_card(
+                            ui.painter(),
+                            rect,
+                            4,
+                            theme::BG_ELEVATED,
+                            theme::BORDER_STRONG,
+                        );
+                    } else if resp.hovered() {
+                        ui.painter().rect_filled(
+                            rect,
+                            CornerRadius::same(4),
+                            Color32::from_rgba_unmultiplied_const(255, 255, 255, 10),
+                        );
+                    }
+                    let fg = if active {
+                        theme::EMERALD_TEXT
+                    } else if resp.hovered() {
+                        theme::TEXT_PRIMARY
+                    } else {
+                        theme::TEXT_MUTED
+                    };
+                    ui.painter().text(
+                        rect.center(),
+                        Align2::CENTER_CENTER,
+                        label,
+                        FontId::monospace(10.0),
+                        fg,
+                    );
+                    if resp
+                        .on_hover_cursor(CursorIcon::PointingHand)
+                        .on_hover_text(if val == 65 {
+                            "高精度 65³ 3D LUT（适合导出达芬奇调色）"
+                        } else {
+                            "标准 33³ 3D LUT（实时拟合更快）"
+                        })
+                        .clicked()
+                    {
+                        *current = val;
+                    }
+                }
+            });
+        });
+}
+
+/// 达芬奇风格实时 RGB + Luma 64 档直方图示波器卡片。
+fn paint_histogram_scope(
+    ui: &mut egui::Ui,
+    bins: Option<&[[f32; 64]; 4]>,
+    width: f32,
+    height: f32,
+) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width.max(120.0), height), Sense::hover());
+    let cr = CornerRadius::same(8);
+    let painter = ui.painter();
+    painter.rect_filled(rect, cr, theme::BG_CANVAS);
+    painter.rect_stroke(
+        rect,
+        cr,
+        Stroke::new(1.0, theme::HAIRLINE),
+        egui::StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink2(vec2(4.0, 6.0));
+    let scope_painter = ui.painter_at(inner);
+
+    // 4 条极细虚线水平参考网格
+    let grid_col = Color32::from_rgba_unmultiplied_const(255, 255, 255, 14);
+    for frac in [0.2_f32, 0.4, 0.6, 0.8] {
+        let y = inner.bottom() - inner.height() * frac;
+        let mut x = inner.left();
+        while x < inner.right() {
+            let x_end = (x + 4.0).min(inner.right());
+            scope_painter.line_segment([pos2(x, y), pos2(x_end, y)], Stroke::new(1.0, grid_col));
+            x += 8.0;
+        }
+    }
+    // 3 条极淡纵向四分位参考线
+    let v_grid_col = Color32::from_rgba_unmultiplied_const(255, 255, 255, 9);
+    for frac in [0.25_f32, 0.5, 0.75] {
+        let x = inner.left() + inner.width() * frac;
+        scope_painter.line_segment(
+            [pos2(x, inner.top()), pos2(x, inner.bottom())],
+            Stroke::new(1.0, v_grid_col),
+        );
+    }
+
+    let Some(data) = bins else {
+        scope_painter.text(
+            inner.center(),
+            Align2::CENTER_CENTER,
+            "拖入图片后显示实时直方图",
+            FontId::proportional(11.0),
+            theme::TEXT_MUTED,
+        );
+        return;
+    };
+
+    let channels: [([f32; 64], Color32, Color32); 3] = [
+        (
+            data[0],
+            Color32::from_rgba_unmultiplied(248, 81, 96, 48),
+            Color32::from_rgba_unmultiplied(248, 81, 96, 175),
+        ),
+        (
+            data[1],
+            Color32::from_rgba_unmultiplied(45, 212, 130, 44),
+            Color32::from_rgba_unmultiplied(45, 212, 130, 170),
+        ),
+        (
+            data[2],
+            Color32::from_rgba_unmultiplied(56, 152, 255, 50),
+            Color32::from_rgba_unmultiplied(56, 152, 255, 185),
+        ),
+    ];
+
+    for (series, fill_col, stroke_col) in channels {
+        paint_scope_area(&scope_painter, inner, &series, fill_col, stroke_col, 1.15);
+    }
+
+    // Crisp 白色 Luma 亮度包络线
+    let luma_pts = scope_curve_points(inner, &data[3]);
+    scope_painter.add(egui::Shape::line(
+        luma_pts,
+        Stroke::new(1.35, Color32::from_rgba_unmultiplied(244, 245, 248, 224)),
+    ));
+}
+
+fn scope_curve_points(bounds: Rect, series: &[f32; 64]) -> Vec<egui::Pos2> {
+    let mut pts = Vec::with_capacity(64);
+    let n = (series.len() - 1) as f32;
+    for (i, &val) in series.iter().enumerate() {
+        let t = i as f32 / n;
+        let v = val.clamp(0.0, 1.0);
+        pts.push(pos2(
+            bounds.left() + bounds.width() * t,
+            bounds.bottom() - bounds.height() * v,
+        ));
+    }
+    pts
+}
+
+fn paint_scope_area(
+    painter: &egui::Painter,
+    bounds: Rect,
+    series: &[f32; 64],
+    fill: Color32,
+    stroke: Color32,
+    stroke_width: f32,
+) {
+    let top_pts = scope_curve_points(bounds, series);
+    let base_y = bounds.bottom();
+    let mut mesh = egui::epaint::Mesh::default();
+    for (i, &top_p) in top_pts.iter().enumerate() {
+        mesh.colored_vertex(top_p, fill);
+        mesh.colored_vertex(pos2(top_p.x, base_y), Color32::TRANSPARENT);
+        if i > 0 {
+            let cur = (i * 2) as u32;
+            let prev = cur - 2;
+            mesh.add_triangle(prev, prev + 1, cur);
+            mesh.add_triangle(cur, prev + 1, cur + 1);
+        }
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    painter.add(egui::Shape::line(
+        top_pts,
+        Stroke::new(stroke_width, stroke),
+    ));
 }
 
 fn slider_label_row(ui: &mut egui::Ui, label: &str, value_text: &str, enabled: bool) {
@@ -644,8 +870,32 @@ mod tests {
         assert_eq!(state.ev, 0.0);
         assert_eq!(state.gamma, 1.0);
         assert_eq!(state.tonemap, ToneMapMode::Linear);
+        assert_eq!(state.lut_size, 33);
+        assert!(state.scope_bins.is_none());
         assert!(!state.lut_active());
         assert_eq!(state.split_x(1280.0), None);
+    }
+
+    #[test]
+    fn lut_size_normalizes_to_33_or_65() {
+        assert_eq!(normalize_lut_size(33), 33);
+        assert_eq!(normalize_lut_size(65), 65);
+        assert_eq!(normalize_lut_size(17), 33);
+    }
+
+    #[test]
+    fn color_panel_renders_with_histogram_scope_headless() {
+        let ctx = egui::Context::default();
+        let mut state = ColorPanelState::new();
+        state.open = true;
+        state.scope_bins = Some([[0.4; 64]; 4]);
+        let mut out = ColorPanelOutput::default();
+        let mut frame = ctx.run_ui(egui::RawInput::default(), |ui| {
+            out = show_color_panel(ui, &mut state, 1280.0);
+        });
+        frame.textures_delta.clear();
+        assert!(out.open);
+        assert_eq!(out.lut_size, 33);
     }
 
     #[test]

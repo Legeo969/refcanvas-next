@@ -101,6 +101,12 @@ impl<B: TextureBackend> TexturePool<B> {
         self.budget_bytes
     }
 
+    /// 动态调整显存预算（字节）；若调低后超出新预算，立即按 LRU 淘汰最久未用纹理。
+    pub fn set_budget_bytes(&mut self, budget_bytes: usize) {
+        self.budget_bytes = budget_bytes;
+        self.evict_to_fit(0);
+    }
+
     /// 当前已占用显存（字节）。
     pub fn used_bytes(&self) -> usize {
         self.used_bytes
@@ -368,6 +374,49 @@ mod tests {
         assert_eq!(pool.evictions(), 0);
         assert_eq!(pool.used_bytes(), 300);
         assert!(pool.contains(&key(1)) && pool.contains(&key(3)) && pool.contains(&key(4)));
+    }
+
+    #[test]
+    fn set_budget_bytes_evicts_lru_immediately_when_shrunk() {
+        let mut pool = TexturePool::new(FakeBackend::default(), 1000);
+        for n in 0..5 {
+            pool.insert(key(n), desc_100()).expect("insert");
+        }
+        assert_eq!(pool.used_bytes(), 500);
+        assert_eq!(pool.evictions(), 0);
+
+        // 刷新 0 号纹理热度，使其在缩减预算时得以保留。
+        assert!(pool.get(&key(0)).is_some());
+
+        // 缩小至 300 字节：应立即淘汰最久未用的 1 号与 2 号纹理。
+        pool.set_budget_bytes(300);
+        assert_eq!(pool.budget_bytes(), 300);
+        assert!(pool.used_bytes() <= 300);
+        assert_eq!(pool.used_bytes(), 300);
+        assert_eq!(pool.len(), 3);
+        assert_eq!(pool.evictions(), 2);
+        assert!(pool.contains(&key(0)));
+        assert!(!pool.contains(&key(1)));
+        assert!(!pool.contains(&key(2)));
+        assert!(pool.contains(&key(3)));
+        assert!(pool.contains(&key(4)));
+        let backend = pool_backend(&pool);
+        assert_eq!(backend.live.len(), 3);
+        assert_eq!(backend.destroyed, 2);
+        assert_eq!(backend.live.values().sum::<usize>(), 300);
+
+        // 调高预算不应淘汰或触发错误。
+        pool.set_budget_bytes(800);
+        assert_eq!(pool.budget_bytes(), 800);
+        assert_eq!(pool.used_bytes(), 300);
+        assert_eq!(pool.evictions(), 2);
+
+        // 缩至 0 应清空所有驻留纹理。
+        pool.set_budget_bytes(0);
+        assert_eq!(pool.used_bytes(), 0);
+        assert!(pool.is_empty());
+        assert_eq!(pool.evictions(), 5);
+        assert!(pool_backend(&pool).live.is_empty());
     }
 
     /// 取出池内后端（仅测试使用）。

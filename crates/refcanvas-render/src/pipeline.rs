@@ -32,10 +32,10 @@ pub struct GlobalsUniform {
     pub hdr_output: f32,
     /// 3D LUT 边长，偏移 52。
     pub lut_size: f32,
-    /// 对齐填充，偏移 56。
-    pub _pad3: f32,
-    /// 对齐填充，偏移 60。
-    pub _pad4: f32,
+    /// `> 0.5` 时启用画布全局灰度查看，偏移 56。
+    pub grayscale: f32,
+    /// `> 0.5` 时显示画布背景世界点阵，偏移 60。
+    pub show_grid_dots: f32,
 }
 
 impl Default for GlobalsUniform {
@@ -53,8 +53,8 @@ impl Default for GlobalsUniform {
             tonemap_mode: 0.0,
             hdr_output: 0.0,
             lut_size: 2.0,
-            _pad3: 0.0,
-            _pad4: 0.0,
+            grayscale: 0.0,
+            show_grid_dots: 1.0,
         }
     }
 }
@@ -163,8 +163,10 @@ mod tests {
     fn globals_uniform_layout_matches_wgsl() {
         // WGSL: viewport@0, zoom@8, _pad0@12, pan@16, _pad1@24, _pad2@28,
         //       sdr_white_level@32, exposure_scale@36, gamma@40, tonemap_mode@44,
-        //       hdr_output@48, lut_size@52, _pad3@56, _pad4@60 -> 64 字节。
+        //       hdr_output@48, lut_size@52, grayscale@56, show_grid_dots@60 -> 64 字节。
         assert_eq!(std::mem::size_of::<GlobalsUniform>(), 64);
+        assert_eq!(std::mem::offset_of!(GlobalsUniform, grayscale), 56);
+        assert_eq!(std::mem::offset_of!(GlobalsUniform, show_grid_dots), 60);
         let value = GlobalsUniform {
             viewport: [1.0, 2.0],
             zoom: 3.0,
@@ -178,8 +180,8 @@ mod tests {
             tonemap_mode: 1.0,
             hdr_output: 1.0,
             lut_size: 33.0,
-            _pad3: 0.0,
-            _pad4: 0.0,
+            grayscale: 1.0,
+            show_grid_dots: 0.0,
         };
         let bytes = bytemuck::bytes_of(&value);
         assert_eq!(
@@ -193,6 +195,12 @@ mod tests {
         assert_eq!(&bytes[32..36], &2.5f32.to_le_bytes());
         assert_eq!(&bytes[36..40], &4.0f32.to_le_bytes());
         assert_eq!(&bytes[52..56], &33.0f32.to_le_bytes());
+        assert_eq!(&bytes[56..60], &1.0f32.to_le_bytes());
+        assert_eq!(&bytes[60..64], &0.0f32.to_le_bytes());
+
+        let defaults = GlobalsUniform::default();
+        assert_eq!(defaults.grayscale, 0.0);
+        assert_eq!(defaults.show_grid_dots, 1.0);
     }
 
     #[test]

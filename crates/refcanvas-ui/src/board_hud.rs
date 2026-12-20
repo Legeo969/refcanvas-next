@@ -23,14 +23,28 @@ pub enum BoardTool {
 }
 
 /// 参考板悬浮工具胶囊与缩放胶囊触发的交互动作。
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct BoardHudActions {
     /// 切换参考板工具模式（选择 / 裁切 / 吸色）。
     pub set_tool: Option<BoardTool>,
     /// 水平整齐排列全部参考图。
     pub align_row: bool,
+    /// 整齐网格排列全部参考图。
+    pub align_grid: bool,
+    /// 多选左对齐。
+    pub align_left: bool,
+    /// 多选顶对齐。
+    pub align_top: bool,
     /// 自适应视图（等价 `Space`）。
     pub fit_view: bool,
+    /// 切换画布灰度测明度（`G`）。
+    pub toggle_grayscale: bool,
+    /// 锁定 / 解锁选中项（`L`）。
+    pub toggle_lock: bool,
+    /// 修改选中项不透明度（`0.1..=1.0`）。
+    pub set_opacity: Option<f32>,
+    /// 导出整板高清 PNG。
+    pub export_board_png: bool,
     /// 新建 Markdown 便签。
     pub new_note: bool,
     /// 切换仿色浮层（等价 `M`）。
@@ -132,16 +146,32 @@ pub fn show_board_hud(
 
                         theme::v_divider(ui, 16.0);
 
-                        // 组 2：视图与色彩（排列 | 自适应 | 仿色）
+                        // 组 2：视图与色彩（排列 | 网格 | 自适应 | 灰度 | 仿色）
                         if icon_button(ui, Icon::AlignRow, false, false, "将参考图水平整齐排列")
                             .clicked()
                         {
                             actions.align_row = true;
                         }
+                        if icon_button(ui, Icon::Grid, false, false, "整齐网格排列全部参考图")
+                            .clicked()
+                        {
+                            actions.align_grid = true;
+                        }
                         if icon_button(ui, Icon::FitView, false, false, "自适应视口（Space）")
                             .clicked()
                         {
                             actions.fit_view = true;
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::Grayscale,
+                            state.grayscale,
+                            false,
+                            "画布灰度测明度（G）",
+                        )
+                        .clicked()
+                        {
+                            actions.toggle_grayscale = true;
                         }
                         if icon_button(
                             ui,
@@ -157,7 +187,7 @@ pub fn show_board_hud(
 
                         theme::v_divider(ui, 16.0);
 
-                        // 组 3：画布编辑（撤销 | 重做 | 旋转 | 置顶 | 保存）
+                        // 组 3：画布编辑（撤销 | 重做 | 旋转 | 置顶 | 保存 | 导出）
                         if icon_button(ui, Icon::Undo, false, false, "撤销（Ctrl+Z）").clicked()
                         {
                             actions.undo = true;
@@ -193,6 +223,10 @@ pub fn show_board_hud(
                         {
                             actions.save_workspace = true;
                         }
+                        if icon_button(ui, Icon::Export, false, false, "导出整板高清 PNG").clicked()
+                        {
+                            actions.export_board_png = true;
+                        }
                     });
                 });
             let r = frame_resp.response.rect;
@@ -206,6 +240,95 @@ pub fn show_board_hud(
                 );
             }
         });
+
+    // 1.5. 选中项微工具胶囊（仅在选中 1 项或以上时于悬浮工具栏正下方浮现）
+    if state.selected_count >= 1 {
+        egui::Area::new(egui::Id::unique("refcanvas-board-selection-capsule"))
+            .anchor(Align2::CENTER_TOP, vec2(center_offset_x, 98.0))
+            .show(ctx, |ui| {
+                let frame_resp = egui::Frame::NONE
+                    .fill(theme::BG_GLASS_CARD)
+                    .stroke(Stroke::new(1.0, theme::BORDER_STRONG))
+                    .corner_radius(CornerRadius::same(11))
+                    .shadow(theme::SHADOW_FLOATING)
+                    .inner_margin(Margin::symmetric(8, 4))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().interact_size.y = 24.0;
+                            ui.spacing_mut().item_spacing.x = 5.0;
+
+                            let lock_icon = if state.selected_locked {
+                                Icon::Lock
+                            } else {
+                                Icon::Unlock
+                            };
+                            let lock_tip = if state.selected_locked {
+                                "解锁选中项（L）"
+                            } else {
+                                "锁定选中项（L）"
+                            };
+                            if icon_button(ui, lock_icon, state.selected_locked, false, lock_tip)
+                                .clicked()
+                            {
+                                actions.toggle_lock = true;
+                            }
+
+                            let mut opacity = state.selected_opacity.clamp(0.1, 1.0);
+                            let (slider_resp, changed) = theme::studio_slider_f32(
+                                ui,
+                                &mut opacity,
+                                0.1..=1.0,
+                                74.0,
+                                theme::EMERALD,
+                                true,
+                            );
+                            slider_resp.on_hover_text("调整选中项不透明度");
+                            if changed {
+                                actions.set_opacity = Some(opacity.clamp(0.1, 1.0));
+                            }
+                            let (pct_r, _) =
+                                ui.allocate_exact_size(vec2(36.0, 20.0), egui::Sense::hover());
+                            ui.painter().text(
+                                pct_r.center(),
+                                Align2::CENTER_CENTER,
+                                format!("{:.0}%", opacity * 100.0),
+                                FontId::monospace(10.5),
+                                theme::TEXT_SECONDARY,
+                            );
+
+                            if state.selected_count >= 2 {
+                                theme::v_divider(ui, 14.0);
+                                theme::status_badge(
+                                    ui,
+                                    &format!("已选 {} 项", state.selected_count),
+                                    theme::EMERALD_TEXT,
+                                    theme::EMERALD_SOFT,
+                                );
+                                if icon_button(ui, Icon::AlignLeft, false, false, "左对齐选中项")
+                                    .clicked()
+                                {
+                                    actions.align_left = true;
+                                }
+                                if icon_button(ui, Icon::AlignTop, false, false, "顶对齐选中项")
+                                    .clicked()
+                                {
+                                    actions.align_top = true;
+                                }
+                            }
+                        });
+                    });
+                let r = frame_resp.response.rect;
+                if r.width() > 26.0 {
+                    ui.painter().line_segment(
+                        [
+                            pos2(r.left() + 11.0, r.top() + 1.0),
+                            pos2(r.right() - 11.0, r.top() + 1.0),
+                        ],
+                        Stroke::new(1.0, theme::GLASS_SPECULAR),
+                    );
+                }
+            });
+    }
 
     // 2. 右下角悬浮缩放胶囊
     egui::Area::new(egui::Id::unique("refcanvas-board-zoom-pill"))

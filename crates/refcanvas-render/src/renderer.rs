@@ -219,6 +219,19 @@ impl CanvasRenderer {
         self.surface_format
     }
 
+    /// 当前显存预算（字节）。
+    pub fn budget_bytes(&self) -> usize {
+        self.pool.budget_bytes()
+    }
+
+    /// 动态调整显存预算（字节）；调低预算时立即按 LRU 淘汰并同步释放关联 BindGroup 与元数据。
+    pub fn set_budget_bytes(&mut self, budget_bytes: usize) {
+        self.pool.set_budget_bytes(budget_bytes);
+        let pool = &self.pool;
+        self.bind_groups.retain(|key, _| pool.contains(key));
+        self.hdr_keys.retain(|key| pool.contains(key));
+    }
+
     /// 已上传纹理的字节数。
     pub fn used_bytes(&self) -> usize {
         self.pool.used_bytes()
@@ -396,8 +409,8 @@ impl CanvasRenderer {
             tonemap_mode: self.exposure.mode.as_u32() as f32,
             hdr_output: if self.hdr.hdr_enabled { 1.0 } else { 0.0 },
             lut_size: self.lut.size() as f32,
-            _pad3: 0.0,
-            _pad4: 0.0,
+            grayscale: if snapshot.grayscale { 1.0 } else { 0.0 },
+            show_grid_dots: if snapshot.show_grid_dots { 1.0 } else { 0.0 },
         };
         self.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));

@@ -202,6 +202,18 @@ pub struct BrowseViewState {
     pub inspector_expanded: bool,
     /// 是否打开沉浸式全屏预览舞台。
     pub quick_look_open: bool,
+    /// 是否展平显示子目录全部素材（Flat View）。
+    pub flat_view: bool,
+    /// 音视频快进 / 快退步长（秒，与 `AppSettings.media_seek_step_secs` 同步）。
+    pub seek_step_secs: f64,
+    /// 全屏 HUD 自动隐藏延时（秒，与 `AppSettings.fullscreen_hud_hide_secs` 同步）。
+    pub hud_hide_secs: f64,
+    /// 新建文件夹轻量弹窗的输入名称。
+    folder_prompt: Option<String>,
+    /// 重命名轻量弹窗的 `(目标路径, 新名称)`。
+    rename_prompt: Option<(PathBuf, String)>,
+    /// 弹窗刚打开时请求自动聚焦输入框。
+    prompt_needs_focus: bool,
     /// 上次拖动进度条触发实时 Seek 的时间戳（秒），用于节流防卡顿。
     last_seek_time: f64,
     /// 拖动进度条期间本地锁定的播放位置（秒），避免在途心跳回弹及松手发旧值。
@@ -233,6 +245,12 @@ impl Default for BrowseViewState {
             selected: None,
             inspector_expanded: false,
             quick_look_open: false,
+            flat_view: false,
+            seek_step_secs: 5.0,
+            hud_hide_secs: 1.8,
+            folder_prompt: None,
+            rename_prompt: None,
+            prompt_needs_focus: false,
             last_seek_time: -1.0,
             media_scrub_pos: None,
             fs_zoom: 1.0,
@@ -259,6 +277,12 @@ pub struct BrowseViewAction {
     pub go_up: bool,
     /// 刷新当前目录。
     pub refresh: bool,
+    /// 切换子目录展平（Flat View）。
+    pub toggle_flat_view: bool,
+    /// 在当前目录创建子文件夹。
+    pub create_folder: Option<String>,
+    /// 原地重命名文件或文件夹 `(原路径, 新名称)`。
+    pub rename_path: Option<(PathBuf, String)>,
     /// 请求后台解码可见的缩略图列表。
     pub request_thumbnails: Vec<AssetId>,
     /// 选中的媒体条目发生变化（用于触发 3D 模型加载 / 视频探测 / PDF 首页渲染）。
@@ -389,9 +413,11 @@ impl BrowseViewState {
             .and_then(|id| data.media.iter().find(|m| m.asset_id == id))
             .cloned();
         if let Some(item) = selected_item.as_ref() {
-            let typing = ui.ctx().egui_wants_keyboard_input();
+            let prompt_open = self.folder_prompt.is_some() || self.rename_prompt.is_some();
+            let typing = prompt_open || ui.ctx().egui_wants_keyboard_input();
+            let seek_step = self.seek_step_secs.max(1.0);
             if !typing {
-                let (space, esc, left, right, bracket_l, bracket_r, pg_up, pg_dn, del) =
+                let (space, esc, left, right, bracket_l, bracket_r, pg_up, pg_dn, del, f2) =
                     ui.ctx().input(|i| {
                         (
                             i.key_pressed(egui::Key::Space),
@@ -403,6 +429,7 @@ impl BrowseViewState {
                             i.key_pressed(egui::Key::PageUp),
                             i.key_pressed(egui::Key::PageDown),
                             i.key_pressed(egui::Key::Delete),
+                            i.key_pressed(egui::Key::F2),
                         )
                     });
                 let is_playable = matches!(item.kind, AssetKind::Video | AssetKind::Audio);
@@ -415,9 +442,9 @@ impl BrowseViewState {
                             action.toggle_media_play = true;
                         }
                         if left {
-                            action.seek_media_relative = Some(-5.0);
+                            action.seek_media_relative = Some(-seek_step);
                         } else if right {
-                            action.seek_media_relative = Some(5.0);
+                            action.seek_media_relative = Some(seek_step);
                         }
                         if bracket_l || pg_up {
                             self.step_selection(&nav_ids, -1, &mut action);
@@ -450,15 +477,18 @@ impl BrowseViewState {
                     } else if right {
                         self.step_selection(&nav_ids, 1, &mut action);
                     }
+                } else if f2 {
+                    self.rename_prompt = Some((item.path.clone(), item.name.clone()));
+                    self.prompt_needs_focus = true;
                 } else if del {
                     action.trash_file = Some(item.path.clone());
                 } else if space {
                     self.set_fullscreen(true, &mut action);
                 } else if is_playable {
                     if left {
-                        action.seek_media_relative = Some(-5.0);
+                        action.seek_media_relative = Some(-seek_step);
                     } else if right {
-                        action.seek_media_relative = Some(5.0);
+                        action.seek_media_relative = Some(seek_step);
                     }
                 }
             }
@@ -481,7 +511,183 @@ impl BrowseViewState {
             self.show_fullscreen_stage(ui.ctx(), item, &data.inspector, &nav_ids, &mut action);
         }
 
+        // ── 5. 新建文件夹 / 重命名居中轻量弹窗 ──
+        self.show_prompts(ui.ctx(), &mut action);
+
         action
+    }
+
+    fn show_prompts(&mut self, ctx: &egui::Context, action: &mut BrowseViewAction) {
+        if self.folder_prompt.is_none() && self.rename_prompt.is_none() {
+            return;
+        }
+        let is_folder = self.folder_prompt.is_some();
+        let esc = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc {
+            self.folder_prompt = None;
+            self.rename_prompt = None;
+            self.prompt_needs_focus = false;
+            return;
+        }
+
+        let screen = ctx.content_rect();
+        let card_size = vec2(360.0_f32.min((screen.width() - 32.0).max(260.0)), 142.0);
+        let card_rect = Rect::from_center_size(screen.center(), card_size);
+
+        let mut cancel = false;
+        let mut confirm = false;
+        let mut needs_focus = self.prompt_needs_focus;
+
+        // 半透明遮罩
+        egui::Area::new(egui::Id::unique("refcanvas-browse-prompt-backdrop"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(screen.min)
+            .show(ctx, |ui| {
+                let (bg_rect, bg_resp) = ui.allocate_exact_size(screen.size(), Sense::click());
+                ui.painter().rect_filled(
+                    bg_rect,
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied_const(6, 7, 10, 140),
+                );
+                if bg_resp.clicked() {
+                    cancel = true;
+                }
+            });
+
+        // 磨砂居中对话框
+        egui::Area::new(egui::Id::unique("refcanvas-browse-prompt-modal"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(card_rect.min)
+            .show(ctx, |ui| {
+                let (r, _) = ui.allocate_exact_size(card_rect.size(), Sense::hover());
+                ui.painter()
+                    .add(theme::SHADOW_POPOVER.as_shape(r, CornerRadius::same(14)));
+                theme::paint_glass_card(
+                    ui.painter(),
+                    r,
+                    14,
+                    theme::BG_GLASS_CARD,
+                    theme::BORDER_STRONG,
+                );
+
+                ui.scope_builder(egui::UiBuilder::new().max_rect(r.shrink(16.0)), |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 7.0;
+                        let (ic_r, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
+                        paint_icon(
+                            ui.painter(),
+                            Rect::from_center_size(ic_r.center(), vec2(14.5, 14.5)),
+                            if is_folder {
+                                Icon::FolderPlus
+                            } else {
+                                Icon::Rename
+                            },
+                            theme::EMERALD_TEXT,
+                        );
+                        ui.label(
+                            egui::RichText::new(if is_folder {
+                                "新建文件夹"
+                            } else {
+                                "重命名"
+                            })
+                            .size(14.0)
+                            .strong()
+                            .color(theme::TEXT_PRIMARY),
+                        );
+                    });
+
+                    let edit_id = egui::Id::unique(if is_folder {
+                        "refcanvas-new-folder-input"
+                    } else {
+                        "refcanvas-rename-input"
+                    });
+                    let buf: &mut String = if let Some(ref mut name) = self.folder_prompt {
+                        name
+                    } else {
+                        &mut self
+                            .rename_prompt
+                            .as_mut()
+                            .expect("rename prompt checked")
+                            .1
+                    };
+                    let hint = if is_folder {
+                        "输入文件夹名称..."
+                    } else {
+                        "输入新名称..."
+                    };
+                    let resp = ui.add_sized(
+                        vec2(ui.available_width(), 30.0),
+                        egui::TextEdit::singleline(buf)
+                            .id(edit_id)
+                            .margin(Margin::symmetric(10, 6))
+                            .font(FontId::proportional(12.5))
+                            .text_color(theme::TEXT_PRIMARY)
+                            .hint_text(
+                                egui::RichText::new(hint)
+                                    .size(12.0)
+                                    .color(theme::TEXT_MUTED),
+                            ),
+                    );
+                    if needs_focus {
+                        resp.request_focus();
+                        needs_focus = false;
+                    }
+                    if (resp.lost_focus() || resp.has_focus())
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        confirm = true;
+                    }
+
+                    let can_submit = !buf.trim().is_empty();
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.add_enabled_ui(can_submit, |ui| {
+                                if theme::primary_button(
+                                    ui,
+                                    if is_folder { "创建" } else { "确认" },
+                                )
+                                .clicked()
+                                {
+                                    confirm = true;
+                                }
+                            });
+                            if theme::secondary_button(ui, "取消").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+                });
+            });
+
+        self.prompt_needs_focus = needs_focus;
+
+        if cancel {
+            self.folder_prompt = None;
+            self.rename_prompt = None;
+            self.prompt_needs_focus = false;
+            return;
+        }
+        if confirm {
+            if let Some(name) = self.folder_prompt.take() {
+                let trimmed = name.trim().to_string();
+                if !trimmed.is_empty() {
+                    action.create_folder = Some(trimmed);
+                }
+            } else if let Some((path, new_name)) = self.rename_prompt.take() {
+                let trimmed = new_name.trim().to_string();
+                let old_name = path
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default();
+                if !trimmed.is_empty() && trimmed != old_name {
+                    action.rename_path = Some((path, trimmed));
+                }
+            }
+            self.prompt_needs_focus = false;
+        }
     }
 
     fn reset_fs_view(&mut self) {
@@ -771,6 +977,25 @@ impl BrowseViewState {
                     {
                         action.refresh = true;
                     }
+                    if icon_button(
+                        ui,
+                        Icon::Layers,
+                        self.flat_view,
+                        false,
+                        "展平显示子目录全部素材",
+                    )
+                    .clicked()
+                    {
+                        action.toggle_flat_view = true;
+                    }
+                    ui.add_enabled_ui(data.current_dir.is_some(), |ui| {
+                        if icon_button(ui, Icon::FolderPlus, false, false, "在当前目录新建文件夹")
+                            .clicked()
+                        {
+                            self.folder_prompt = Some(String::new());
+                            self.prompt_needs_focus = true;
+                        }
+                    });
 
                     ui.add_space(4.0);
                     theme::v_divider(ui, 16.0);
@@ -963,14 +1188,15 @@ impl BrowseViewState {
                 if extending_hud {
                     self.fs_last_activity = now;
                 }
+                let hide_delay = self.hud_hide_secs.clamp(0.5, 10.0);
                 let hud_alpha = if !self.fs_hud_revealed {
                     0.0_f32
                 } else {
                     let elapsed = (now - self.fs_last_activity).max(0.0);
-                    if elapsed < 1.8 {
+                    if elapsed < hide_delay {
                         1.0_f32
                     } else {
-                        let fade_t = ((elapsed - 1.8) / 0.25).clamp(0.0, 1.0);
+                        let fade_t = ((elapsed - hide_delay) / 0.25).clamp(0.0, 1.0);
                         (1.0 - fade_t) as f32
                     }
                 };
@@ -982,7 +1208,7 @@ impl BrowseViewState {
                     self.fs_hud_revealed && hud_alpha > 0.02 && !extending_hud;
                 if self.fs_hud_timer_active {
                     let elapsed = (now - self.fs_last_activity).max(0.0);
-                    if elapsed >= 1.8 {
+                    if elapsed >= hide_delay {
                         ctx.request_repaint();
                     } else {
                         ctx.request_repaint_after(std::time::Duration::from_millis(250));
@@ -1358,8 +1584,11 @@ impl BrowseViewState {
                                     action,
                                     &mut self.last_seek_time,
                                     &mut self.media_scrub_pos,
-                                    is_audio,
-                                    true,
+                                    TransportBarOpts {
+                                        seek_step_secs: self.seek_step_secs,
+                                        is_audio,
+                                        wide: true,
+                                    },
                                 );
                             });
                         } else if is_3d {
@@ -2037,8 +2266,11 @@ impl BrowseViewState {
                                 action,
                                 &mut self.last_seek_time,
                                 &mut self.media_scrub_pos,
-                                item.kind == AssetKind::Audio,
-                                false,
+                                TransportBarOpts {
+                                    seek_step_secs: self.seek_step_secs,
+                                    is_audio: item.kind == AssetKind::Audio,
+                                    wide: false,
+                                },
                             );
                         }
 
@@ -2476,12 +2708,36 @@ impl BrowseViewState {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = gap;
                                 for folder in row {
-                                    if folder_tile(ui, &folder.name, card_w).clicked() {
+                                    let f_resp = folder_tile(ui, &folder.name, card_w);
+                                    if f_resp.clicked() {
                                         self.selected = None;
                                         self.media_scrub_pos = None;
                                         action.stop_media = true;
                                         action.open_dir = Some(folder.path.clone());
                                     }
+                                    f_resp.context_menu(|ui| {
+                                        if ui.button("打开文件夹").clicked() {
+                                            self.selected = None;
+                                            self.media_scrub_pos = None;
+                                            action.stop_media = true;
+                                            action.open_dir = Some(folder.path.clone());
+                                            ui.close();
+                                        }
+                                        if ui.button("重命名（F2）").clicked() {
+                                            self.rename_prompt =
+                                                Some((folder.path.clone(), folder.name.clone()));
+                                            self.prompt_needs_focus = true;
+                                            ui.close();
+                                        }
+                                        if ui.button("在资源管理器中显示").clicked() {
+                                            action.reveal_in_explorer = Some(folder.path.clone());
+                                            ui.close();
+                                        }
+                                        if ui.button("复制完整路径").clicked() {
+                                            action.copy_path = Some(folder.path.clone());
+                                            ui.close();
+                                        }
+                                    });
                                 }
                             });
                             ui.add_space(8.0);
@@ -2586,6 +2842,12 @@ impl BrowseViewState {
                                         if ui.button("拖出到外部软件（PS / Blender）").clicked()
                                         {
                                             action.drag_out_file = Some(item.path.clone());
+                                            ui.close();
+                                        }
+                                        if ui.button("重命名（F2）").clicked() {
+                                            self.rename_prompt =
+                                                Some((item.path.clone(), item.name.clone()));
+                                            self.prompt_needs_focus = true;
                                             ui.close();
                                         }
                                         if ui.button("在资源管理器中显示").clicked() {
@@ -3520,6 +3782,13 @@ fn paint_fs_nav_arrow(
     resp.on_hover_text(tooltip)
 }
 
+#[derive(Clone, Copy)]
+struct TransportBarOpts {
+    seek_step_secs: f64,
+    is_audio: bool,
+    wide: bool,
+}
+
 /// 毛玻璃卡片式专业音视频播放控制条（自动适配右侧 Inspector 紧凑宽与全屏影院宽屏）。
 fn show_media_transport_bar(
     ui: &mut egui::Ui,
@@ -3527,9 +3796,12 @@ fn show_media_transport_bar(
     action: &mut BrowseViewAction,
     last_seek_time: &mut f64,
     scrub_pos: &mut Option<f64>,
-    is_audio: bool,
-    wide: bool,
+    opts: TransportBarOpts,
 ) {
+    let seek_step = opts.seek_step_secs.max(1.0);
+    let step_label = format_seek_step(seek_step);
+    let is_audio = opts.is_audio;
+    let wide = opts.wide;
     let dur = inspector.media_duration_secs.max(0.0);
     if dur <= 0.0 {
         *scrub_pos = None;
@@ -3643,11 +3915,11 @@ fn show_media_transport_bar(
                         if wide { 11.5 } else { 10.0 },
                         false,
                         false,
-                        "后退 5 秒（←）",
+                        &format!("后退 {step_label} 秒（←）"),
                     )
                     .clicked()
                     {
-                        action.seek_media_relative = Some(-5.0);
+                        action.seek_media_relative = Some(-seek_step);
                     }
                     if icon_button_round(
                         ui,
@@ -3669,11 +3941,11 @@ fn show_media_transport_bar(
                         if wide { 11.5 } else { 10.0 },
                         false,
                         false,
-                        "前进 5 秒（→）",
+                        &format!("前进 {step_label} 秒（→）"),
                     )
                     .clicked()
                     {
-                        action.seek_media_relative = Some(5.0);
+                        action.seek_media_relative = Some(seek_step);
                     }
                     if is_audio
                         && icon_button_round(
@@ -4058,6 +4330,14 @@ fn paint_audio_stage(
         badge_font,
         badge_fg,
     );
+}
+
+fn format_seek_step(secs: f64) -> String {
+    if (secs - secs.round()).abs() < 0.05 {
+        format!("{:.0}", secs.round())
+    } else {
+        format!("{secs:.1}")
+    }
 }
 
 fn format_media_time(secs: f64) -> String {

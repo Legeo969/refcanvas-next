@@ -144,6 +144,27 @@ pub enum Icon {
     Sparkles,
     /// 精致小叉（清空/关闭标签）
     CloseSmall,
+    // ── 阶段 1B 增强操作 ──────────────────────────────────────────────────────
+    /// 设置齿轮（6 齿 + 中心圆孔）
+    Settings,
+    /// 画布灰度测明度（半实心半空心对比圆）
+    Grayscale,
+    /// 闭合挂锁
+    Lock,
+    /// 打开挂锁
+    Unlock,
+    /// 左对齐（竖基准线 + 双不等长横条）
+    AlignLeft,
+    /// 顶对齐（横基准线 + 双不等高竖条）
+    AlignTop,
+    /// 导出（托盘 + 向上箭头）
+    Export,
+    /// 新建文件夹（文件夹 + 小加号）
+    FolderPlus,
+    /// 重命名（斜铅笔）
+    Rename,
+    /// 图层 / 子目录展平（双层菱形堆叠）
+    Layers,
 }
 
 #[inline]
@@ -1214,6 +1235,211 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color3
             let r = s * 0.42;
             painter.line_segment([pos2(c.x - r, c.y - r), pos2(c.x + r, c.y + r)], thin);
             painter.line_segment([pos2(c.x + r, c.y - r), pos2(c.x - r, c.y + r)], thin);
+        }
+        // ── 阶段 1B 增强操作 ──────────────────────────────────────────────────
+        Icon::Settings => {
+            // 精致 6 齿圆润齿轮轮廓 + 中心圆孔
+            let outer_r = s * 0.78;
+            let inner_r = s * 0.56;
+            let teeth = 6_usize;
+            let mut pts = Vec::with_capacity(teeth * 4);
+            for i in 0..teeth {
+                let base = (i as f32) * TAU / (teeth as f32) - FRAC_PI_2;
+                let step = TAU / (teeth as f32);
+                let a0 = base - step * 0.24;
+                let a1 = base - step * 0.14;
+                let a2 = base + step * 0.14;
+                let a3 = base + step * 0.24;
+                pts.push(pos2(c.x + a0.cos() * inner_r, c.y + a0.sin() * inner_r));
+                pts.push(pos2(c.x + a1.cos() * outer_r, c.y + a1.sin() * outer_r));
+                pts.push(pos2(c.x + a2.cos() * outer_r, c.y + a2.sin() * outer_r));
+                pts.push(pos2(c.x + a3.cos() * inner_r, c.y + a3.sin() * inner_r));
+            }
+            painter.add(Shape::Path(PathShape::closed_line(pts, stroke)));
+            painter.circle_filled(c, s * 0.25, with_alpha(color, 0.18));
+            painter.circle_stroke(c, s * 0.26, thin);
+        }
+        Icon::Grayscale => {
+            // 外圆环 + 左半实心填充（对比圆）
+            let r = s * 0.68;
+            let segs = 12_usize;
+            let mut mesh = Mesh::default();
+            mesh.colored_vertex(c, color);
+            for i in 0..=segs {
+                let a = FRAC_PI_2 + (i as f32 / segs as f32) * PI;
+                mesh.colored_vertex(pos2(c.x + a.cos() * r, c.y + a.sin() * r), color);
+            }
+            for i in 0..segs as u32 {
+                mesh.add_triangle(0, i + 1, i + 2);
+            }
+            painter.add(Shape::mesh(mesh));
+            painter.circle_stroke(c, r, stroke);
+        }
+        Icon::Lock => {
+            // 闭合挂锁：顶部拱形锁梁 + 圆角锁体 + 锁孔点
+            let body = Rect::from_center_size(pos2(c.x, c.y + s * 0.24), vec2(s * 1.18, s * 0.88));
+            let shackle_c = pos2(c.x, body.top() - s * 0.08);
+            let shackle_r = s * 0.34;
+            let mut shackle = vec![pos2(shackle_c.x - shackle_r, body.top() + 0.5)];
+            shackle.extend(arc_points(shackle_c, shackle_r, PI, TAU, 12));
+            shackle.push(pos2(shackle_c.x + shackle_r, body.top() + 0.5));
+            painter.add(Shape::line(shackle, stroke));
+            painter.rect_filled(body, CornerRadius::same(3), with_alpha(color, 0.18));
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            painter.circle_filled(
+                pos2(c.x, body.center().y - s * 0.04),
+                (s * 0.12).max(1.1),
+                color,
+            );
+            painter.line_segment(
+                [
+                    pos2(c.x, body.center().y + s * 0.04),
+                    pos2(c.x, body.center().y + s * 0.22),
+                ],
+                thin,
+            );
+        }
+        Icon::Unlock => {
+            // 打开挂锁：锁梁左侧抬起
+            let body = Rect::from_center_size(pos2(c.x, c.y + s * 0.24), vec2(s * 1.18, s * 0.88));
+            let shackle_c = pos2(c.x + s * 0.14, body.top() - s * 0.14);
+            let shackle_r = s * 0.34;
+            let mut shackle = arc_points(shackle_c, shackle_r, PI * 1.15, TAU, 12);
+            shackle.push(pos2(shackle_c.x + shackle_r, body.top() + 0.5));
+            painter.add(Shape::line(shackle, stroke));
+            painter.rect_filled(body, CornerRadius::same(3), with_alpha(color, 0.16));
+            painter.rect_stroke(body, CornerRadius::same(3), stroke, StrokeKind::Inside);
+            painter.circle_filled(
+                pos2(c.x, body.center().y - s * 0.04),
+                (s * 0.12).max(1.1),
+                color,
+            );
+        }
+        Icon::AlignLeft => {
+            // 左侧竖基准线 + 两条不等长横条
+            let lx = c.x - s * 0.66;
+            painter.line_segment([pos2(lx, c.y - s * 0.72), pos2(lx, c.y + s * 0.72)], stroke);
+            let top_bar = Rect::from_min_size(
+                pos2(lx + s * 0.24, c.y - s * 0.44),
+                vec2(s * 1.08, s * 0.32),
+            );
+            let bot_bar = Rect::from_min_size(
+                pos2(lx + s * 0.24, c.y + s * 0.12),
+                vec2(s * 0.68, s * 0.32),
+            );
+            painter.rect_filled(top_bar, CornerRadius::same(2), with_alpha(color, 0.22));
+            painter.rect_stroke(top_bar, CornerRadius::same(2), thin, StrokeKind::Inside);
+            painter.rect_filled(bot_bar, CornerRadius::same(2), with_alpha(color, 0.38));
+            painter.rect_stroke(bot_bar, CornerRadius::same(2), thin, StrokeKind::Inside);
+        }
+        Icon::AlignTop => {
+            // 顶部横基准线 + 两条不等高竖条
+            let ty = c.y - s * 0.66;
+            painter.line_segment([pos2(c.x - s * 0.72, ty), pos2(c.x + s * 0.72, ty)], stroke);
+            let left_bar = Rect::from_min_size(
+                pos2(c.x - s * 0.44, ty + s * 0.24),
+                vec2(s * 0.32, s * 1.08),
+            );
+            let right_bar = Rect::from_min_size(
+                pos2(c.x + s * 0.12, ty + s * 0.24),
+                vec2(s * 0.32, s * 0.68),
+            );
+            painter.rect_filled(left_bar, CornerRadius::same(2), with_alpha(color, 0.22));
+            painter.rect_stroke(left_bar, CornerRadius::same(2), thin, StrokeKind::Inside);
+            painter.rect_filled(right_bar, CornerRadius::same(2), with_alpha(color, 0.38));
+            painter.rect_stroke(right_bar, CornerRadius::same(2), thin, StrokeKind::Inside);
+        }
+        Icon::Export => {
+            // 底部开放托盘 + 向上导出箭头
+            let o = s * 0.66;
+            painter.add(Shape::line(
+                vec![
+                    pos2(c.x - o, c.y + s * 0.04),
+                    pos2(c.x - o, c.y + o),
+                    pos2(c.x + o, c.y + o),
+                    pos2(c.x + o, c.y + s * 0.04),
+                ],
+                stroke,
+            ));
+            let tip = pos2(c.x, c.y - s * 0.72);
+            painter.line_segment([pos2(c.x, c.y + s * 0.30), tip], stroke);
+            draw_arrowhead(painter, tip, -FRAC_PI_2, s * 0.42, stroke);
+        }
+        Icon::FolderPlus => {
+            // 开放文件夹轮廓 + 右下/中心小加号
+            let back = Rect::from_center_size(pos2(c.x, c.y + s * 0.08), vec2(s * 1.66, s * 1.12));
+            let outline = vec![
+                pos2(back.left(), back.bottom()),
+                pos2(back.left(), back.top() - s * 0.22),
+                pos2(back.left() + s * 0.56, back.top() - s * 0.22),
+                pos2(back.left() + s * 0.74, back.top()),
+                pos2(back.right(), back.top()),
+                pos2(back.right(), back.bottom()),
+            ];
+            painter.add(Shape::convex_polygon(
+                outline.clone(),
+                with_alpha(color, 0.12),
+                Stroke::NONE,
+            ));
+            painter.add(Shape::Path(PathShape::closed_line(outline, thin)));
+            let pc = pos2(c.x, c.y + s * 0.14);
+            let pr = s * 0.28;
+            painter.line_segment([pos2(pc.x - pr, pc.y), pos2(pc.x + pr, pc.y)], stroke);
+            painter.line_segment([pos2(pc.x, pc.y - pr), pos2(pc.x, pc.y + pr)], stroke);
+        }
+        Icon::Rename => {
+            // 斜 45° 铅笔 + 笔尖
+            let p_tip = pos2(c.x - s * 0.68, c.y + s * 0.68);
+            let p_n1 = pos2(c.x - s * 0.52, c.y + s * 0.24);
+            let p_n2 = pos2(c.x - s * 0.24, c.y + s * 0.52);
+            let p_b1 = pos2(c.x + s * 0.36, c.y - s * 0.64);
+            let p_b2 = pos2(c.x + s * 0.64, c.y - s * 0.36);
+            let body = vec![p_n1, p_b1, p_b2, p_n2];
+            painter.add(Shape::convex_polygon(
+                body.clone(),
+                with_alpha(color, 0.20),
+                Stroke::NONE,
+            ));
+            painter.add(Shape::Path(PathShape::closed_line(body, thin)));
+            painter.add(Shape::Path(PathShape::closed_line(
+                vec![p_tip, p_n1, p_n2],
+                thin,
+            )));
+            painter.line_segment(
+                [
+                    pos2(c.x + s * 0.18, c.y - s * 0.46),
+                    pos2(c.x + s * 0.46, c.y - s * 0.18),
+                ],
+                thin,
+            );
+        }
+        Icon::Layers => {
+            // 双层菱形堆叠（用于 Flat View 展平子目录）
+            let top_c = pos2(c.x, c.y - s * 0.22);
+            let rx = s * 0.78;
+            let ry = s * 0.40;
+            let top_diamond = vec![
+                pos2(top_c.x, top_c.y - ry),
+                pos2(top_c.x + rx, top_c.y),
+                pos2(top_c.x, top_c.y + ry),
+                pos2(top_c.x - rx, top_c.y),
+            ];
+            painter.add(Shape::convex_polygon(
+                top_diamond.clone(),
+                with_alpha(color, 0.20),
+                Stroke::NONE,
+            ));
+            painter.add(Shape::Path(PathShape::closed_line(top_diamond, stroke)));
+            // 下层半透轮廓
+            let dy = s * 0.44;
+            painter.add(Shape::line(
+                vec![
+                    pos2(top_c.x - rx, top_c.y + dy),
+                    pos2(top_c.x, top_c.y + ry + dy),
+                    pos2(top_c.x + rx, top_c.y + dy),
+                ],
+                Stroke::new(thin.width, with_alpha(color, 0.85)),
+            ));
         }
     }
 }

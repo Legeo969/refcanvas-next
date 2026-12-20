@@ -241,6 +241,16 @@ struct BoardWindow {
     crop_anchor: [f32; 2],
     /// 当前激活的 GPU 3D LUT（用于 `.cube` 导出与状态保持）。
     active_lut: Option<refcanvas_color::LutVolume>,
+    /// 全局灰度测明度查看开关（`G`）。
+    pub(crate) grayscale: bool,
+    /// 空地 `Shift+左键拖拽` 框选多选起点（屏幕逻辑像素）。
+    pub(crate) marquee_start: Option<[f32; 2]>,
+    /// 空地 `Shift+左键拖拽` 框选多选当前点（屏幕逻辑像素）。
+    pub(crate) marquee_current: Option<[f32; 2]>,
+    /// 直方图示波器缓存键 `(target_item_id, lut_generation)`，避免每帧重算。
+    pub(crate) scope_cache_key: Option<(u64, u32)>,
+    /// LUT 代际号（每次拟合或重置递增以刷新直方图缓存）。
+    pub(crate) lut_generation: u32,
 }
 
 /// 应用状态（渲染线程独占，不使用全局 `Arc<Mutex<AppState>>`）。
@@ -392,12 +402,15 @@ impl App {
         self.order.first().copied()
     }
 
-    /// 启动时从 `workspace_state.json` 恢复参考板、收藏夹与浏览页多标签。
+    /// 启动时从 `workspace_state.json` 恢复参考板、收藏夹、浏览页多标签与偏好设置。
     fn restore_workspace_into(&mut self, bw: &mut BoardWindow, viewport: [f32; 2]) {
         let Some(ws) = workspace_store::load_workspace(&workspace_store::default_workspace_path())
         else {
             return;
         };
+        let app_settings = ws.settings.to_app_settings();
+        bw.ui.settings.settings = app_settings.clone();
+        apply_settings_to_window(bw, &app_settings);
         if !ws.favorites.is_empty() {
             bw.ui.sidebar.favorites = ws
                 .favorites
@@ -441,6 +454,7 @@ impl App {
                         item.scale,
                         item.crop_uv,
                         item.opacity,
+                        item.locked,
                     );
                 }
             }
@@ -466,7 +480,25 @@ impl App {
     }
 }
 
-/// 将当前窗口的全部参考板、收藏夹与浏览页标签原子写入 `workspace_state.json`。
+/// 将 [`refcanvas_ui::AppSettings`] 实时应用到指定窗口的相机、显存预算与媒体预览设置。
+pub(crate) fn apply_settings_to_window(bw: &mut BoardWindow, s: &refcanvas_ui::AppSettings) {
+    bw.camera.set_mode(if s.default_damping_smooth {
+        refcanvas_core::CameraDampingMode::SpringSmooth
+    } else {
+        refcanvas_core::CameraDampingMode::InstantZeroDamping
+    });
+    bw.renderer
+        .renderer_mut()
+        .set_budget_bytes((s.vram_budget_mb.clamp(256, 4096) as usize) * 1024 * 1024);
+    bw.ui.browse.seek_step_secs = s.media_seek_step_secs as f64;
+    bw.ui.browse.hud_hide_secs = s.fullscreen_hud_hide_secs as f64;
+    bw.media_preview.set_media_speed(s.media_default_speed);
+    if bw.media_preview.project().media_loop != s.media_default_loop {
+        bw.media_preview.toggle_media_loop();
+    }
+}
+
+/// 将当前窗口的全部参考板、收藏夹、浏览页标签与偏好设置原子写入 `workspace_state.json`。
 pub(crate) fn save_window_workspace(bw: &BoardWindow) -> Result<(), String> {
     let mut boards = Vec::with_capacity(bw.saved_boards.len());
     for idx in 0..bw.saved_boards.len() {
@@ -494,6 +526,7 @@ pub(crate) fn save_window_workspace(bw: &BoardWindow) -> Result<(), String> {
                     scale: it.scale,
                     crop_uv: it.crop_uv,
                     opacity: it.opacity,
+                    locked: it.locked,
                 })
             })
             .collect();
@@ -524,6 +557,7 @@ pub(crate) fn save_window_workspace(bw: &BoardWindow) -> Result<(), String> {
         favorites,
         tabs,
         active_tab,
+        settings: workspace_store::SavedSettings::from(&bw.ui.settings.settings),
     };
     workspace_store::save_workspace(&workspace_store::default_workspace_path(), &ws)
 }
@@ -668,6 +702,11 @@ impl App {
             pixel_picker: None,
             crop_anchor: [0.0, 0.0],
             active_lut: None,
+            grayscale: false,
+            marquee_start: None,
+            marquee_current: None,
+            scope_cache_key: None,
+            lut_generation: 0,
         };
         let mut board_window = board_window;
         if first_window {

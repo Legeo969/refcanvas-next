@@ -16,6 +16,7 @@ pub mod drawer;
 pub mod fonts;
 pub mod icons;
 pub mod interaction;
+pub mod settings_modal;
 pub mod sidebar;
 pub mod status_bar;
 pub mod theme;
@@ -36,6 +37,9 @@ pub use interaction::{
     CameraAction, CanvasInput, CropSession, GestureController, HitTarget, InteractionController,
     InteractionModifiers, InteractionOutput, NoteBoard, NoteCard, RadialAction, RadialMenuState,
     clamp_crop_uv, collect_modifiers, hit_test,
+};
+pub use settings_modal::{
+    AppSettings, BridgeInfo, SettingsActions, SettingsModalState, SettingsTab,
 };
 pub use sidebar::{LocationEntry, SidebarAction, SidebarState};
 pub use status_bar::{
@@ -69,6 +73,8 @@ pub struct UiFrameOutput {
     pub color: ColorPanelOutput,
     /// M4 交互本帧输出（径向菜单 / 吸色 / 裁切 / 便签 / 穿透临时接管）。
     pub interaction: InteractionOutput,
+    /// 设置中心弹窗本帧输出（偏好设置变更 / 复制 Token / 打开数据目录 / 恢复默认）。
+    pub settings: SettingsActions,
     /// 供 `GestureController` 消费的画布指针/滚轮/按键快照（已避开 UI 控件焦点）。
     pub canvas_input: CanvasInput,
 }
@@ -94,6 +100,8 @@ pub struct UiState {
     pub overlay: CanvasOverlayData,
     /// M4 交互控制器（径向菜单 / 吸色 / 裁切 / 便签 / 穿透）。
     pub interaction: InteractionController,
+    /// Apple Pro 设置中心模态窗状态（`Ctrl+,` 或顶栏齿轮开关）。
+    pub settings: SettingsModalState,
     frame_times: VecDeque<Instant>,
 }
 
@@ -114,6 +122,7 @@ impl UiState {
             color: ColorPanelState::new(),
             overlay: CanvasOverlayData::default(),
             interaction: InteractionController::new(),
+            settings: SettingsModalState::new(),
             frame_times: VecDeque::with_capacity(64),
         }
     }
@@ -162,6 +171,10 @@ impl UiState {
         let mut drawer_output = DrawerOutput::default();
         let mut color_output = ColorPanelOutput::default();
         let mut interaction_output = InteractionOutput::default();
+        let mut settings_actions = SettingsActions::default();
+
+        // 同步设置弹窗开启态至顶栏齿轮高亮
+        self.status.settings_open = self.settings.open;
 
         let status = &self.status;
         let sidebar = &mut self.sidebar;
@@ -171,13 +184,24 @@ impl UiState {
         let color = &mut self.color;
         let overlay = &self.overlay;
         let interaction = &mut self.interaction;
+        let settings = &mut self.settings;
         let mode = status.mode;
         let sidebar_width = if sidebar.open { 220.0 } else { 0.0 };
 
         let ctx = self.ctx.clone();
         let output = ctx.run_ui(raw_input, |ui| {
+            // 全局快捷键 Ctrl+, 开关设置中心
+            if ui.ctx().input(|i| {
+                i.modifiers.command && !i.modifiers.alt && i.key_pressed(egui::Key::Comma)
+            }) {
+                settings.toggle();
+            }
+
             // 1. 44px Apple 统一无边框顶栏
             top_bar = show_top_bar(ui, status);
+            if top_bar.toggle_settings {
+                settings.toggle();
+            }
 
             // 2. 24px 极简底部状态栏
             show_footer_bar(ui, status);
@@ -203,13 +227,19 @@ impl UiState {
                 }
                 interaction_output = interaction.show(ui, mods);
             }
+
+            // 5. 顶层设置中心磨砂玻璃模态窗
+            settings_actions = settings.show(ui.ctx());
         });
 
-        let canvas_input = if mode == WorkspaceMode::Browse || browse_data.viewing_trash {
-            CanvasInput::default()
-        } else {
-            GestureController::collect_input(&self.ctx)
-        };
+        self.status.settings_open = self.settings.open;
+
+        let canvas_input =
+            if mode == WorkspaceMode::Browse || browse_data.viewing_trash || self.settings.open {
+                CanvasInput::default()
+            } else {
+                GestureController::collect_input(&self.ctx)
+            };
         let primitives = self.ctx.tessellate(output.shapes, output.pixels_per_point);
 
         UiFrameOutput {
@@ -224,6 +254,7 @@ impl UiState {
             drawer: drawer_output,
             color: color_output,
             interaction: interaction_output,
+            settings: settings_actions,
             canvas_input,
         }
     }

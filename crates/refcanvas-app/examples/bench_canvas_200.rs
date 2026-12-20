@@ -112,6 +112,8 @@ fn snapshot_for(camera: &CameraTransform, items: &[SceneItem]) -> CanvasFrameSna
         snap_guides: Vec::new(),
         selection: None,
         pixel_picker: None,
+        grayscale: false,
+        show_grid_dots: true,
     }
 }
 

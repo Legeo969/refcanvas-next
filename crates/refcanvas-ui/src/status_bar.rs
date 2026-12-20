@@ -57,6 +57,16 @@ pub struct StatusBarState {
     pub maximized: bool,
     /// 当前表面是否为 HDR 输出。
     pub hdr_output: bool,
+    /// 当前是否开启画布灰度测明度模式。
+    pub grayscale: bool,
+    /// 当前画布选中的参考图数量。
+    pub selected_count: usize,
+    /// 当前选中项是否处于锁定状态。
+    pub selected_locked: bool,
+    /// 当前选中项的不透明度（`0.1..=1.0`）。
+    pub selected_opacity: f32,
+    /// 设置中心弹窗当前是否打开。
+    pub settings_open: bool,
     /// 底部状态栏临时提示。
     pub status_message: Option<String>,
 }
@@ -79,6 +89,11 @@ impl Default for StatusBarState {
             click_through: false,
             maximized: false,
             hdr_output: false,
+            grayscale: false,
+            selected_count: 0,
+            selected_locked: false,
+            selected_opacity: 1.0,
+            settings_open: false,
             status_message: None,
         }
     }
@@ -101,6 +116,8 @@ pub struct TopBarActions {
     pub paste_clipboard: bool,
     /// 新建独立窗口（`Ctrl+N`）。
     pub new_window: bool,
+    /// 打开 / 关闭设置中心（`Ctrl+,`）。
+    pub toggle_settings: bool,
     /// 切换阻尼模式。
     pub toggle_damping: bool,
     /// 开始拖拽无边框窗口。
@@ -146,8 +163,9 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &StatusBarState) -> TopBarActions 
             let paste_w = measure_paste_pill_width(ui);
             // segmented control: 3 * 84 + 2 * 2 + 3 * 2 = 262
             let seg_outer_w = 262.0_f32;
-            // 右侧: paste + 4 + pin(28) + 4 + plus(28) + 4 + div(7) + 4 + win*3(90) + 4*2(8)
-            let right_controls_w = paste_w + 4.0 + 28.0 + 4.0 + 28.0 + 4.0 + 7.0 + 4.0 + 98.0;
+            // 右侧: paste + 4 + pin(28) + 4 + plus(28) + 4 + settings(28) + 4 + div(7) + 4 + win*3(90) + 4*2(8)
+            let right_controls_w =
+                paste_w + 4.0 + 28.0 + 4.0 + 28.0 + 4.0 + 28.0 + 4.0 + 7.0 + 4.0 + 98.0;
 
             ui.horizontal_centered(|ui| {
                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -261,6 +279,17 @@ pub fn show_top_bar(ui: &mut egui::Ui, state: &StatusBarState) -> TopBarActions 
 
                     theme::v_divider(ui, 16.0);
 
+                    if icon_button(
+                        ui,
+                        Icon::Settings,
+                        state.settings_open,
+                        false,
+                        "设置（Ctrl+,）",
+                    )
+                    .clicked()
+                    {
+                        actions.toggle_settings = true;
+                    }
                     if icon_button(ui, Icon::Plus, false, false, "新建独立窗口（Ctrl+N）").clicked()
                     {
                         actions.new_window = true;

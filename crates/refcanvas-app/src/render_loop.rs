@@ -173,6 +173,7 @@ impl ApplicationHandler for App {
                 || !bw.in_flight.is_empty()
                 || bw.item_drag.is_some()
                 || bw.item_resize.is_some()
+                || bw.marquee_start.is_some()
                 || bw.ui.interaction.radial.is_tracking()
                 || bw.media_preview.is_media_playing()
                 || bw.ui.browse.fs_hud_timer_active();
@@ -395,6 +396,48 @@ impl App {
             .cloned()
             .unwrap_or_else(|| "参考板 01".to_string());
         bw.ui.sidebar.trash_count = bw.trash.len();
+        if bw.ui.settings.open {
+            let (endpoint, token, capture_dir) = if let Some(bridge) = self.bridge.as_ref() {
+                (
+                    bridge.base_url(),
+                    bridge.token().to_string(),
+                    bridge.capture_dir().to_string_lossy().into_owned(),
+                )
+            } else {
+                (
+                    "未启动".to_string(),
+                    String::new(),
+                    crate::library::default_cache_dir()
+                        .to_string_lossy()
+                        .into_owned(),
+                )
+            };
+            bw.ui.settings.bridge_info = refcanvas_ui::BridgeInfo {
+                endpoint,
+                token,
+                capture_dir,
+                backend: self.backend_name.clone(),
+                hdr_output: bw.renderer.is_hdr(),
+                version: env!("CARGO_PKG_VERSION").to_string(),
+            };
+        }
+        if bw.ui.color.open {
+            let target_id = bw
+                .ui
+                .color
+                .candidates
+                .get(bw.ui.color.target_index)
+                .map(|c| BoardItemId(c.id))
+                .or_else(|| bw.board.selected());
+            let next_key = target_id.map(|id| (id.0, bw.lut_generation));
+            if next_key != bw.scope_cache_key {
+                bw.scope_cache_key = next_key;
+                bw.ui.color.scope_bins = target_id
+                    .and_then(|id| bw.board.item(id))
+                    .and_then(|it| bw.board.asset(it.asset))
+                    .and_then(|asset| compute_scope_bins(&asset.path).ok());
+            }
+        }
         bw.ui.status = StatusBarState {
             mode: bw.ui.status.mode,
             board_name: active_board_name,
@@ -402,7 +445,7 @@ impl App {
             damping_mode: bw.camera.mode(),
             fps,
             vram_used_bytes: vram_used as u64,
-            vram_budget_bytes: 512 * 1024 * 1024,
+            vram_budget_bytes: bw.renderer.renderer().budget_bytes() as u64,
             backend: self.backend_name.clone(),
             item_count: bw.board.item_count(),
             sidebar_open: bw.ui.sidebar.open,
@@ -411,6 +454,11 @@ impl App {
             click_through: bw.chrome.is_click_through(),
             maximized: bw.window.is_maximized(),
             hdr_output: bw.renderer.is_hdr(),
+            grayscale: bw.grayscale,
+            selected_count: bw.board.selected_count(),
+            selected_locked: bw.board.is_selected_locked(),
+            selected_opacity: bw.board.selected_opacity(),
+            settings_open: bw.ui.settings.open,
             status_message: bw.status_message.clone().or(drawer_hint),
         };
         bw.ui.overlay = build_canvas_overlay(bw);
@@ -492,6 +540,37 @@ impl App {
         }
         if ui_output.top_bar.toggle_maximize {
             bw.window.set_maximized(!bw.window.is_maximized());
+        }
+
+        // 3b. 处理设置中心动作（注意：settings.open 切换已在 UiState::run_frame 内完成，勿重复 toggle）。
+        if ui_output.settings.settings_changed || ui_output.settings.reset_defaults {
+            let applied = bw.ui.settings.settings.clone();
+            crate::apply_settings_to_window(bw, &applied);
+            if let Err(err) = crate::save_window_workspace(bw) {
+                bw.status_message = Some(format!("保存偏好设置失败: {err}"));
+            } else if ui_output.settings.reset_defaults {
+                bw.status_message = Some("已恢复默认偏好设置".to_string());
+            }
+        }
+        if ui_output.settings.copy_bridge_token {
+            if let Some(bridge) = self.bridge.as_ref() {
+                bw.ui.context().copy_text(bridge.token().to_string());
+                bw.status_message = Some("已复制浏览器扩展桥接 Token".to_string());
+            } else {
+                bw.status_message = Some("浏览器扩展桥接服务未启动".to_string());
+            }
+        }
+        if ui_output.settings.open_data_dir {
+            let ws_path = crate::workspace_store::default_workspace_path();
+            let target = if ws_path.exists() {
+                ws_path
+            } else {
+                crate::library::default_cache_dir()
+            };
+            match reveal_path_in_explorer(&target) {
+                Ok(()) => bw.status_message = Some("已在资源管理器中打开数据目录".to_string()),
+                Err(err) => bw.status_message = Some(format!("打开数据目录失败：{err}")),
+            }
         }
 
         // 4. 处理左侧导航栏动作（瞬时打开目录 / 多参考板无缝切换 / 新建参考板 / 回收站）。
@@ -592,6 +671,50 @@ impl App {
         if ui_output.browse.refresh {
             bw.browser.reload(&self.paths);
             bw.status_message = Some("已刷新当前目录".to_string());
+        }
+        if ui_output.browse.toggle_flat_view {
+            bw.ui.browse.flat_view = !bw.ui.browse.flat_view;
+            bw.browser
+                .set_flat_view(bw.ui.browse.flat_view, &self.paths);
+            bw.status_message = Some(if bw.ui.browse.flat_view {
+                "已开启子目录展平视图".to_string()
+            } else {
+                "已关闭子目录展平视图".to_string()
+            });
+        }
+        if let Some(name) = ui_output.browse.create_folder {
+            match bw.browser.create_folder(&name, &self.paths) {
+                Ok(path) => {
+                    let display_name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(name);
+                    bw.status_message = Some(format!("已新建文件夹：{display_name}"));
+                }
+                Err(err) => bw.status_message = Some(err),
+            }
+        }
+        if let Some((path, new_name)) = ui_output.browse.rename_path {
+            let is_active_preview = bw
+                .media_preview
+                .active_asset()
+                .and_then(|id| bw.browser.path_of(id))
+                == Some(path.as_path());
+            let is_selected =
+                bw.ui.browse.selected.and_then(|id| bw.browser.path_of(id)) == Some(path.as_path());
+            if is_active_preview || is_selected {
+                bw.media_preview.stop_media();
+            }
+            match bw.browser.rename_entry(&path, &new_name, &self.paths) {
+                Ok(dest) => {
+                    let display_name = dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or(new_name);
+                    bw.status_message = Some(format!("已重命名为：{display_name}"));
+                }
+                Err(err) => bw.status_message = Some(err),
+            }
         }
         if let Some(tab_idx) = ui_output.browse.select_tab
             && let Some(dir) = bw.browser.select_tab(tab_idx, &self.paths)
@@ -882,6 +1005,76 @@ impl App {
             }
             bw.status_message = Some("已水平整齐排列画布参考图".to_string());
         }
+        if ui_output.board_hud.align_grid {
+            if bw.board.align_grid() {
+                if let Some((min, max)) = bw.board.focus_rect() {
+                    bw.camera.focus_world_rect(min, max, 0.9);
+                }
+                let _ = crate::save_window_workspace(bw);
+                bw.status_message = Some("已按网格整齐排列未锁定参考图".to_string());
+            } else {
+                bw.status_message = Some("没有可排列的未锁定参考图".to_string());
+            }
+        }
+        if ui_output.board_hud.align_left {
+            if bw.board.align_selected_left() {
+                let _ = crate::save_window_workspace(bw);
+                bw.status_message = Some("已将选中参考图左对齐".to_string());
+            } else {
+                bw.status_message = Some("请至少选中两张未锁定参考图后再对齐".to_string());
+            }
+        }
+        if ui_output.board_hud.align_top {
+            if bw.board.align_selected_top() {
+                let _ = crate::save_window_workspace(bw);
+                bw.status_message = Some("已将选中参考图顶对齐".to_string());
+            } else {
+                bw.status_message = Some("请至少选中两张未锁定参考图后再对齐".to_string());
+            }
+        }
+        if ui_output.board_hud.toggle_grayscale {
+            bw.grayscale = !bw.grayscale;
+            bw.status_message = Some(if bw.grayscale {
+                "已开启画布灰度测明度模式（G）".to_string()
+            } else {
+                "已关闭画布灰度测明度模式（G）".to_string()
+            });
+        }
+        if ui_output.board_hud.toggle_lock && bw.board.toggle_selected_lock() {
+            let locked = bw.board.is_selected_locked();
+            let _ = crate::save_window_workspace(bw);
+            bw.status_message = Some(if locked {
+                "已锁定选中参考图（L 解锁）".to_string()
+            } else {
+                "已解锁选中参考图".to_string()
+            });
+        }
+        if let Some(opacity) = ui_output.board_hud.set_opacity {
+            bw.board.set_selected_opacity(opacity);
+        }
+        if ui_output.board_hud.export_board_png {
+            let out_dir = std::env::var_os("USERPROFILE")
+                .map(|p| PathBuf::from(p).join("Desktop"))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| crate::library::default_cache_dir().join("exports"));
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let out_path = out_dir.join(format!("refcanvas-board-{stamp}.png"));
+            match bw.board.export_composite_png(&out_path) {
+                Ok((w, h)) => {
+                    let _ = reveal_path_in_explorer(&out_path);
+                    bw.status_message = Some(format!(
+                        "已导出参考板 PNG：{w}×{h}（{}）",
+                        out_path.display()
+                    ));
+                }
+                Err(err) => {
+                    bw.status_message = Some(format!("导出参考板 PNG 失败：{err}"));
+                }
+            }
+        }
         if ui_output.board_hud.undo {
             if bw.board.undo() {
                 bw.status_message = Some("已撤销上一步画布操作".to_string());
@@ -896,8 +1089,12 @@ impl App {
                 bw.status_message = Some("没有可重做的画布操作".to_string());
             }
         }
-        if ui_output.board_hud.rotate_cw && bw.board.rotate_selected_cw() {
-            bw.status_message = Some("已顺时针旋转选中参考图 90°".to_string());
+        if ui_output.board_hud.rotate_cw {
+            if bw.board.is_selected_locked() {
+                bw.status_message = Some("该参考图已锁定（按 L 解锁）".to_string());
+            } else if bw.board.rotate_selected_cw() {
+                bw.status_message = Some("已顺时针旋转选中参考图 90°".to_string());
+            }
         }
         if ui_output.board_hud.bring_front && bw.board.bring_selected_to_front() {
             bw.status_message = Some("已将选中参考图置顶".to_string());
@@ -921,6 +1118,11 @@ impl App {
 
         // 6. 实时同步仿色与曝光参数到 GPU 渲染器（含一键 3D LUT 拟合、重置与 .cube 导出）。
         bw.renderer.set_exposure(ui_output.color.exposure);
+        let target_lut_size = if ui_output.color.lut_size == 65 {
+            65_u32
+        } else {
+            33_u32
+        };
         if let Some((target_id, ref_id)) = ui_output.color.fit_lut {
             let target_path = bw
                 .board
@@ -940,19 +1142,22 @@ impl App {
                             [src.width, src.height],
                             &rf.pixels,
                             [rf.width, rf.height],
-                            refcanvas_color::DEFAULT_LUT_SIZE,
+                            target_lut_size,
                         ) {
                             Ok(lut) => {
                                 bw.renderer.renderer_mut().upload_lut(&lut);
                                 bw.active_lut = Some(lut);
+                                bw.lut_generation = bw.lut_generation.wrapping_add(1);
                                 bw.ui.color.lut_ready = true;
                                 if bw.ui.color.lut_strength <= 0.01 {
                                     bw.ui.color.lut_strength = 1.0;
                                 }
                                 bw.ui.color.split_enabled = true;
-                                let msg = "已拟合 33³ 3D LUT 并实时上屏（拖动分屏线对比）";
-                                bw.ui.color.status = Some(msg.to_string());
-                                bw.status_message = Some(msg.to_string());
+                                let msg = format!(
+                                    "已拟合 {target_lut_size}³ 3D LUT 并实时上屏（拖动分屏线对比）"
+                                );
+                                bw.ui.color.status = Some(msg.clone());
+                                bw.status_message = Some(msg);
                             }
                             Err(err) => {
                                 let msg = format!("3D LUT 拟合失败: {err}");
@@ -973,9 +1178,10 @@ impl App {
             }
         }
         if ui_output.color.reset_lut {
-            let identity = refcanvas_color::LutVolume::identity(refcanvas_color::DEFAULT_LUT_SIZE);
+            let identity = refcanvas_color::LutVolume::identity(target_lut_size);
             bw.renderer.renderer_mut().upload_lut(&identity);
             bw.active_lut = None;
+            bw.lut_generation = bw.lut_generation.wrapping_add(1);
             bw.ui.color.lut_ready = false;
             bw.ui.color.split_enabled = false;
             bw.ui.color.status = Some("已重置为单位 LUT".to_string());
@@ -983,6 +1189,7 @@ impl App {
         }
         if ui_output.color.export_cube {
             if let Some(lut) = bw.active_lut.as_ref() {
+                let export_lut = resample_lut_if_needed(lut, target_lut_size);
                 let out_dir = std::env::var_os("USERPROFILE")
                     .map(|p| PathBuf::from(p).join("Desktop"))
                     .filter(|p| p.exists())
@@ -991,16 +1198,17 @@ impl App {
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
                     .unwrap_or(0);
-                let out_path = out_dir.join(format!("RefCanvas_LUT_{stamp}.cube"));
+                let out_path =
+                    out_dir.join(format!("RefCanvas_LUT_{target_lut_size}_{stamp}.cube"));
                 match refcanvas_color::write_cube_file(
                     &out_path,
                     Some("RefCanvas Next 3D LUT"),
-                    lut,
+                    &export_lut,
                 ) {
                     Ok(()) => {
                         let text = out_path.to_string_lossy().into_owned();
                         bw.ui.context().copy_text(text.clone());
-                        let msg = format!("已导出 .cube 并复制路径：{text}");
+                        let msg = format!("已导出 {target_lut_size}³ .cube 并复制路径：{text}");
                         bw.ui.color.status = Some(msg.clone());
                         bw.status_message = Some(msg);
                     }
@@ -1036,9 +1244,13 @@ impl App {
             shortcut_front,
             shortcut_back,
             shortcut_drag_out,
+            shortcut_grayscale,
+            shortcut_lock,
+            shift_down,
         ) = if typing {
             (
-                false, false, false, None, false, false, false, false, false, false, false,
+                false, false, false, None, false, false, false, false, false, false, false, false,
+                false, false,
             )
         } else {
             bw.ui.context().input(|input| {
@@ -1078,6 +1290,9 @@ impl App {
                         && input.modifiers.command
                         && input.modifiers.shift
                         && input.key_pressed(egui::Key::D),
+                    in_board_mode && !input.modifiers.command && input.key_pressed(egui::Key::G),
+                    in_board_mode && !input.modifiers.command && input.key_pressed(egui::Key::L),
+                    input.modifiers.shift,
                 )
             })
         };
@@ -1107,8 +1322,29 @@ impl App {
                 Err(err) => bw.status_message = Some(format!("保存工作区失败: {err}")),
             }
         }
-        if shortcut_rotate && bw.board.rotate_selected_cw() {
-            bw.status_message = Some("已顺时针旋转选中参考图 90°（R）".to_string());
+        if shortcut_grayscale {
+            bw.grayscale = !bw.grayscale;
+            bw.status_message = Some(if bw.grayscale {
+                "已开启画布灰度测明度模式（G）".to_string()
+            } else {
+                "已关闭画布灰度测明度模式（G）".to_string()
+            });
+        }
+        if shortcut_lock && bw.board.toggle_selected_lock() {
+            let locked = bw.board.is_selected_locked();
+            let _ = crate::save_window_workspace(bw);
+            bw.status_message = Some(if locked {
+                "已锁定选中参考图（按 L 解锁）".to_string()
+            } else {
+                "已解锁选中参考图（L）".to_string()
+            });
+        }
+        if shortcut_rotate {
+            if bw.board.is_selected_locked() {
+                bw.status_message = Some("该参考图已锁定（按 L 解锁）".to_string());
+            } else if bw.board.rotate_selected_cw() {
+                bw.status_message = Some("已顺时针旋转选中参考图 90°（R）".to_string());
+            }
         }
         if shortcut_front && bw.board.bring_selected_to_front() {
             bw.status_message = Some("已将选中参考图置顶（]）".to_string());
@@ -1117,30 +1353,34 @@ impl App {
             bw.status_message = Some("已将选中参考图置底（[）".to_string());
         }
         if delete_pressed && let Some(sel) = bw.board.selected() {
-            if let Some(item) = bw.board.item(sel)
-                && let Some(path) = self.paths.get(item.asset)
-            {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "参考图".to_string());
-                let from_board = bw
-                    .ui
-                    .sidebar
-                    .boards
-                    .get(bw.active_board_idx)
-                    .cloned()
-                    .unwrap_or_else(|| "参考板 01".to_string());
-                bw.trash.push(TrashedBoardItem {
-                    name,
-                    path,
-                    from_board,
-                });
-                bw.ui.sidebar.trash_count = bw.trash.len();
+            if bw.board.item(sel).is_some_and(|i| i.locked) {
+                bw.status_message = Some("该参考图已锁定（按 L 解锁）".to_string());
+            } else {
+                if let Some(item) = bw.board.item(sel)
+                    && let Some(path) = self.paths.get(item.asset)
+                {
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "参考图".to_string());
+                    let from_board = bw
+                        .ui
+                        .sidebar
+                        .boards
+                        .get(bw.active_board_idx)
+                        .cloned()
+                        .unwrap_or_else(|| "参考板 01".to_string());
+                    bw.trash.push(TrashedBoardItem {
+                        name,
+                        path,
+                        from_board,
+                    });
+                    bw.ui.sidebar.trash_count = bw.trash.len();
+                }
+                bw.board.push_undo();
+                bw.board.remove_item(sel);
+                bw.status_message = Some("已移入回收站（原始磁盘文件未删除）".to_string());
             }
-            bw.board.push_undo();
-            bw.board.remove_item(sel);
-            bw.status_message = Some("已移入回收站（原始磁盘文件未删除）".to_string());
         }
         if let Some(screen) = double_clicked_pos {
             let world = bw.camera.screen_to_world(screen);
@@ -1172,25 +1412,63 @@ impl App {
             .context()
             .input(|input| input.pointer.button_down(egui::PointerButton::Primary));
 
-        // 9. 主键按下：优先检测是否命中选中项的四角缩放手柄，否则拾取条目启动拖动。
+        // 9. 主键按下：优先检测是否命中选中项的四角缩放手柄，否则拾取条目（支持 Shift+Click 多选与 Shift+空地拖拽框选）。
         if let Some(screen) = canvas_input.primary_pressed {
-            if let Some(resize) = try_begin_corner_resize(bw, screen) {
+            if !shift_down
+                && bw.board.selected_count() == 1
+                && let Some(resize) = try_begin_corner_resize(bw, screen)
+            {
                 bw.board.push_undo();
                 bw.item_resize = Some(resize);
             } else {
                 let world = bw.camera.screen_to_world(screen);
                 let targets = bw.board.hit_targets();
                 let hit = hit_test(&targets, world);
-                bw.board.select(hit);
                 if let Some(item) = hit {
-                    bw.board.push_undo();
-                    App::begin_item_drag(bw, item, world);
+                    if shift_down {
+                        bw.board.toggle_select(item);
+                    } else if !(bw.board.selected_count() > 1
+                        && bw.board.selected_ids().contains(&item))
+                    {
+                        bw.board.select(Some(item));
+                    }
+                    if bw.board.selected_ids().contains(&item) {
+                        if bw.board.item(item).is_some_and(|s| s.locked) {
+                            bw.status_message = Some("该参考图已锁定（按 L 解锁）".to_string());
+                        } else {
+                            bw.board.push_undo();
+                            App::begin_item_drag(bw, item, world);
+                        }
+                    }
+                } else if shift_down {
+                    bw.marquee_start = Some(screen);
+                    bw.marquee_current = Some(screen);
+                } else {
+                    bw.board.clear_selection();
                 }
             }
         }
 
-        // 10. 四角等比缩放与条目磁吸拖动优先于画布平移。
-        if let Some(resize) = bw.item_resize {
+        // 10. 框选多选、四角等比缩放与条目磁吸拖动优先于画布平移。
+        if let Some(start_screen) = bw.marquee_start {
+            if let Some(pointer) = canvas_input.pointer {
+                bw.marquee_current = Some(pointer);
+            }
+            canvas_input.drag_delta = [0.0, 0.0];
+            if !primary_down {
+                let end_screen = bw.marquee_current.unwrap_or(start_screen);
+                let a = bw.camera.screen_to_world(start_screen);
+                let b = bw.camera.screen_to_world(end_screen);
+                let count = bw.board.select_in_world_rect(a, b);
+                bw.marquee_start = None;
+                bw.marquee_current = None;
+                bw.status_message = Some(if count > 0 {
+                    format!("已框选 {count} 张参考图")
+                } else {
+                    "框选区域内没有参考图".to_string()
+                });
+            }
+        } else if let Some(resize) = bw.item_resize {
             if let Some(pointer) = canvas_input.pointer {
                 let world = bw.camera.screen_to_world(pointer);
                 let dx = world[0] - resize.center_world[0];
@@ -1248,11 +1526,13 @@ impl App {
             draw.lut_strength = lut_strength;
             draw.split_x = ui_output.color.split_x;
         }
-        let snapshot = bw.board.snapshot(
+        let snapshot = bw.board.snapshot_with_view_flags(
             camera,
             bw.camera.mode(),
             bw.snap_guides.clone(),
             bw.pixel_picker,
+            bw.grayscale,
+            bw.ui.settings.settings.show_grid_dots,
         );
 
         // 14. 画布 Pass + egui 叠加 Pass。
@@ -1319,10 +1599,13 @@ impl App {
     }
 }
 
-/// 检测指针是否命中当前选中项的 4 个缩放手柄（10px 命中半径），命中则启动等比缩放。
+/// 检测指针是否命中当前未锁定选中项的 4 个缩放手柄（10px 命中半径），命中则启动等比缩放。
 fn try_begin_corner_resize(bw: &BoardWindow, screen: [f32; 2]) -> Option<ItemResize> {
     let sel_id = bw.board.selected()?;
     let item = bw.board.item(sel_id)?;
+    if item.locked {
+        return None;
+    }
     let (min, max) = bw.board.item_bounds(item);
     let a = bw.camera.world_to_screen(min);
     let b = bw.camera.world_to_screen(max);
@@ -1350,9 +1633,9 @@ fn try_begin_corner_resize(bw: &BoardWindow, screen: [f32; 2]) -> Option<ItemRes
     })
 }
 
-/// 将选中条目包围盒与 Figma 磁吸线投影到屏幕空间，供 `refcanvas-ui` 绘制矢量叠加层。
+/// 将选中条目包围盒、多选附加框、框选选区与 Figma 磁吸线投影到屏幕空间，供 `refcanvas-ui` 绘制矢量叠加层。
 fn build_canvas_overlay(bw: &BoardWindow) -> CanvasOverlayData {
-    let selection_rect = bw.board.selected().and_then(|id| {
+    let project_item_rect = |id: BoardItemId| -> Option<[f32; 4]> {
         let item = bw.board.item(id)?;
         let (min, max) = bw.board.item_bounds(item);
         let a = bw.camera.world_to_screen(min);
@@ -1362,6 +1645,24 @@ fn build_canvas_overlay(bw: &BoardWindow) -> CanvasOverlayData {
             a[1].min(b[1]),
             a[0].max(b[0]),
             a[1].max(b[1]),
+        ])
+    };
+    let primary = bw.board.selected();
+    let selection_rect = primary.and_then(project_item_rect);
+    let extra_selection_rects = bw
+        .board
+        .selected_ids()
+        .into_iter()
+        .filter(|id| Some(*id) != primary)
+        .filter_map(project_item_rect)
+        .collect();
+    let marquee_rect = bw.marquee_start.and_then(|start| {
+        let cur = bw.marquee_current?;
+        Some([
+            start[0].min(cur[0]),
+            start[1].min(cur[1]),
+            start[0].max(cur[0]),
+            start[1].max(cur[1]),
         ])
     });
     let snap_guides = bw
@@ -1384,6 +1685,9 @@ fn build_canvas_overlay(bw: &BoardWindow) -> CanvasOverlayData {
         .collect();
     CanvasOverlayData {
         selection_rect,
+        extra_selection_rects,
+        marquee_rect,
+        selected_locked: bw.board.is_selected_locked(),
         snap_guides,
         item_count: bw.board.item_count(),
         click_through: bw.chrome.is_click_through(),
@@ -1405,13 +1709,69 @@ fn switch_active_board(bw: &mut BoardWindow, target_idx: usize) {
 
 /// 解码图像用于 3D LUT 拟合（统一缩放到 512px 长边，兼容 SDR 与 EXR/HDR）。
 fn decode_image_for_lut(path: &std::path::Path) -> Result<refcanvas_media::DecodedImage, String> {
+    decode_image_with_max_edge(path, 512)
+}
+
+/// 解码图像并缩放到指定最大边长（兼容 SDR 与 EXR/HDR）。
+fn decode_image_with_max_edge(
+    path: &std::path::Path,
+    max_edge: u32,
+) -> Result<refcanvas_media::DecodedImage, String> {
     if refcanvas_media::is_hdr_extension(path) {
         let hdr = refcanvas_media::decode_hdr_file(path).map_err(|e| e.to_string())?;
         let sdr = hdr.to_rgba8_tonemapped(0.0);
-        Ok(refcanvas_media::fit_within(&sdr, 512))
+        Ok(refcanvas_media::fit_within(&sdr, max_edge))
     } else {
-        refcanvas_media::decode_thumbnail(path, 512).map_err(|e| e.to_string())
+        refcanvas_media::decode_thumbnail(path, max_edge).map_err(|e| e.to_string())
     }
+}
+
+/// 计算 64 档归一化 `[R, G, B, Luma]` 直方图示波器曲线（320px 缩略解码 + `histogram_rgba8`）。
+fn compute_scope_bins(path: &std::path::Path) -> Result<[[f32; 64]; 4], String> {
+    let img = decode_image_with_max_edge(path, 320)?;
+    let hist = refcanvas_color::histogram_rgba8(&img.pixels, img.width, img.height);
+    let channels = [&hist.r, &hist.g, &hist.b, &hist.luma];
+    let mut out = [[0.0_f32; 64]; 4];
+    for (ch_idx, src) in channels.iter().enumerate() {
+        let mut peak = 0_u32;
+        let mut buckets = [0_u32; 64];
+        for (i, slot) in buckets.iter_mut().enumerate() {
+            let base = i * 4;
+            let sum = src[base] + src[base + 1] + src[base + 2] + src[base + 3];
+            *slot = sum;
+            if sum > peak {
+                peak = sum;
+            }
+        }
+        if peak > 0 {
+            let inv = 1.0 / peak as f32;
+            for (dst, val) in out[ch_idx].iter_mut().zip(buckets.iter()) {
+                *dst = (*val as f32 * inv).clamp(0.0, 1.0);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// 当用户切换导出精度（33³ / 65³）与当前拟合 LUT 尺寸不一致时，执行三线性重采样。
+fn resample_lut_if_needed(
+    lut: &refcanvas_color::LutVolume,
+    target_size: u32,
+) -> refcanvas_color::LutVolume {
+    if lut.size() == target_size {
+        return lut.clone();
+    }
+    let last = (target_size - 1) as f32;
+    let inv = 1.0 / last;
+    let mut data = Vec::with_capacity((target_size as usize).pow(3));
+    for r in 0..target_size {
+        for g in 0..target_size {
+            for b in 0..target_size {
+                data.push(lut.sample([r as f32 * inv, g as f32 * inv, b as f32 * inv]));
+            }
+        }
+    }
+    refcanvas_color::LutVolume::new(target_size, data).unwrap_or_else(|_| lut.clone())
 }
 
 /// 可靠切换无边框真全屏（Windows 上先解除最大化再进入目标显示器的 `Borderless`，确保彻底盖住任务栏）。

@@ -32,8 +32,10 @@ struct Globals {
     hdr_output: f32,
     // 3D LUT 边长  @52
     lut_size: f32,
-    _pad3: f32, // @56
-    _pad4: f32, // @60
+    // > 0.5 时启用画布全局灰度查看（Rec.709 线性亮度）  @56
+    grayscale: f32,
+    // > 0.5 时显示画布背景世界点阵  @60
+    show_grid_dots: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -188,6 +190,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             rgb = clamp(apply_gamma(rgb, globals.gamma), vec3<f32>(0.0), vec3<f32>(1.0));
         }
     }
+    if (globals.grayscale > 0.5) {
+        // Rec.709 线性空间感知亮度（严格保持 HDR 零截断原则，绝不 clamp！）
+        let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        rgb = vec3<f32>(luma, luma, luma);
+    }
     return vec4<f32>(rgb, texel.a * in.opacity);
 }
 "#;
@@ -209,8 +216,8 @@ struct Globals {
     tonemap_mode: f32,
     hdr_output: f32,
     lut_size: f32,
-    _pad3: f32,
-    _pad4: f32,
+    grayscale: f32,
+    show_grid_dots: f32,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -243,7 +250,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dist_world = length(local - vec2<f32>(spacing * 0.5, spacing * 0.5));
     let dist_px = dist_world * globals.zoom;
     let dot_fade = smoothstep(0.35, 0.85, globals.zoom);
-    let dot_alpha = (1.0 - smoothstep(0.7, 1.4, dist_px)) * 0.22 * dot_fade;
+    let dot_alpha = (1.0 - smoothstep(0.7, 1.4, dist_px))
+        * 0.22
+        * dot_fade
+        * select(0.0, 1.0, globals.show_grid_dots > 0.5);
     let base_col = vec3<f32>(0.0085, 0.0096, 0.0115);
     let dot_col = vec3<f32>(0.045, 0.052, 0.062);
     let color = mix(base_col, dot_col, dot_alpha) * globals.sdr_white_level;

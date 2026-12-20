@@ -1,0 +1,22 @@
+[package]
+name = "refcanvas-render"
+description = "RefCanvas Next wgpu DX12 渲染引擎：scRGB 交换链、无限画布、LOD+LRU 显存池与 3D LUT 着色器"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+refcanvas-core = { workspace = true }
+refcanvas-color = { workspace = true }
+# Pod/Zeroable derive；与 egui-wgpu 使用的版本保持一致
+bytemuck = { version = "1", features = ["derive"] }
+egui = { workspace = true }
+egui-wgpu = { workspace = true }
+lru = { workspace = true }
+thiserror = { workspace = true }
+wgpu = { workspace = true }

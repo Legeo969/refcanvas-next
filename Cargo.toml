@@ -1,0 +1,125 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/refcanvas-core",
+    "crates/refcanvas-media",
+    "crates/refcanvas-color",
+    "crates/refcanvas-win",
+    "crates/refcanvas-render",
+    "crates/refcanvas-ui",
+    "crates/refcanvas-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT"
+publish = false
+
+# 统一锁定第三方依赖版本；成员 crate 一律以 `xxx.workspace = true` 引用，
+# 禁止在成员 crate 中散落版本号（见执行计划书 3.3 节）。
+[workspace.dependencies]
+# --- 内部 crate（严格单向 DAG，见执行计划书 3.2 节）---
+refcanvas-core = { path = "crates/refcanvas-core" }
+refcanvas-media = { path = "crates/refcanvas-media" }
+refcanvas-color = { path = "crates/refcanvas-color" }
+refcanvas-win = { path = "crates/refcanvas-win" }
+refcanvas-render = { path = "crates/refcanvas-render" }
+refcanvas-ui = { path = "crates/refcanvas-ui" }
+
+# --- 窗口与 GPU ---
+winit = "0.30.13"
+# egui-wgpu 0.38.x 要求 wgpu ^30.0，大版本必须严格对齐
+wgpu = "30.0"
+
+# --- 即时模式 UI ---
+# `default_fonts` 作为中文系统字体缺失时的兜底字形（见执行计划书 2.6 节）
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = "0.38.1"
+egui-winit = "0.38.1"
+
+# --- 数据与磁盘 ---
+# rusqlite 0.44 无独立 `fts5` feature：`bundled` 编译的 libsqlite3-sys 默认开启 FTS5
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+jwalk = "0.9.0"
+notify = "9.0.0"
+blake3 = "1.8.9"
+
+# --- 图像与 HDR ---
+image = { version = "0.25.10", default-features = false, features = [
+    "png",
+    "jpeg",
+    "webp",
+    "gif",
+    "bmp",
+    "tiff",
+    "ico",
+    "qoi",
+    "hdr",
+] }
+zune-jpeg = "0.5.17"
+exr = "1.74.3"
+rayon = "1.12.0"
+
+# --- 音视频播放 ---
+rodio = { version = "0.20.1", features = ["symphonia-all"] }
+
+# --- 3D 与文档 ---
+gltf = "1.4.1"
+tobj = "4.0.5"
+stl_io = "0.11.1"
+ufbx = "0.11.8"
+pdfium-render = "0.9.7"
+zip = "9.10.0"
+
+# --- Windows 原生 ---
+windows = { version = "0.101.0", features = [
+    "Data_Pdf",
+    "Foundation",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Ole",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+trash = "5.4.2"
+
+# --- 并发与基础 ---
+crossbeam-channel = "0.5.17"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+thiserror = "2.0.21"
+lru = "0.19.2"
+
+# --- M4 本地脚本校验 / M5 扩展桥接 ---
+sha2 = "0.11.3"
+tiny_http = "0.12.0"
+
+[workspace.lints.clippy]
+all = "warn"
+
+# --- M5-T3：Release 瘦身优化（体积 + 冷启动）---
+[profile.release]
+opt-level = 3
+# thin LTO：跨 crate 内联收益接近 fat LTO，链接时间与内存占用低一个数量级
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
+debug = false
+incremental = false

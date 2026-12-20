@@ -1,0 +1,36 @@
+[package]
+name = "refcanvas-win"
+description = "RefCanvas Next Win32 原生能力：DXGI HDR/白点、透明穿透、热键、OLE 拖出与 Job Object"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# 版本号统一由根 Cargo.toml 的 [workspace.dependencies] 锁定，成员 crate 只追加 feature。
+windows = { workspace = true, features = [
+    "Win32_Devices_Display",
+    # M4-T2 透明穿透 / 置顶：GWL_EXSTYLE、SetWindowPos、SetLayeredWindowAttributes
+    "Win32_UI_WindowsAndMessaging",
+    # M4-T3 OLE 拖出：IDataObject / IDropSource 实现所需的 Vtbl 依赖
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_SystemServices",
+    # M4-T3 剪贴板图片 / 文件路径捕获
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    # M4-T4 CreateJobObjectW 的 SECURITY_ATTRIBUTES 依赖
+    "Win32_Security",
+    # 资源管理器定位：ILCreateFromPathW / ILFree / SHOpenFolderAndSelectItems
+    "Win32_UI_Shell_Common",
+] }
+# `#[implement]` 宏生成的代码直接引用 `windows_core::` 路径，需要同名直接依赖；
+# 版本与根 Cargo.toml 锁定的 `windows` 0.101 保持一致。
+windows-core = "0.101.0"
+# M4-T4：本地脚本 sha256 强制校验
+sha2 = { workspace = true }
+# M4-T3：文件删除统一走 Windows 回收站
+trash = { workspace = true }

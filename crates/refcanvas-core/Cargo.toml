@@ -1,0 +1,22 @@
+[package]
+name = "refcanvas-core"
+description = "RefCanvas Next 领域模型、跨线程消息契约、SQLite 索引、目录扫描、序列折叠与 Blake3 重连"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { workspace = true }
+blake3 = { workspace = true }
+jwalk = { workspace = true }
+notify = { workspace = true }
+rusqlite = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }

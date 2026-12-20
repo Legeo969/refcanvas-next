@@ -1,0 +1,33 @@
+[package]
+name = "refcanvas-media"
+description = "RefCanvas Next 图像/EXR/HDR 解码、Mipmap 缩略图、FFmpeg 封装与 3D/PDF 预览提取"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+refcanvas-core = { workspace = true }
+crossbeam-channel = { workspace = true }
+image = { workspace = true }
+rayon = { workspace = true }
+thiserror = { workspace = true }
+zune-jpeg = { workspace = true }
+# M3-T3：纯 Rust OpenEXR 解码（半精度 / 单精度多通道）
+exr = { workspace = true }
+# M5-T1：3D 模型（glTF / OBJ / STL）与 PDF / 压缩包预览提取
+gltf = { workspace = true }
+tobj = { workspace = true }
+stl_io = { workspace = true }
+ufbx = { workspace = true }
+pdfium-render = { workspace = true }
+zip = { workspace = true }
+# Pro v3：纯 Rust 音频解码与系统原生音频输出
+rodio = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true }
